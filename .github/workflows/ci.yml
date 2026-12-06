@@ -1,0 +1,86 @@
+# Builds and tests every supported configuration on every push to main and on
+# every pull request, on the same Ubuntu release as the main dev machine.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch: # allows a manual run from the GitHub "Actions" tab
+
+# A newer push to the same branch cancels the older, now-irrelevant run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Least privilege: CI only needs to read the code.
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.preset }}
+    runs-on: ubuntu-26.04 # pinned, not ubuntu-latest, so the image cannot change under us
+    strategy:
+      # Run all 8 even if one fails: knowing WHICH configs fail is the point.
+      fail-fast: false
+      matrix:
+        preset:
+          - gcc-debug
+          - gcc-release
+          - gcc-asan-ubsan
+          - gcc-tsan
+          - clang-debug
+          - clang-release
+          - clang-asan-ubsan
+          - clang-tsan
+    steps:
+      # Third-party actions are pinned to a commit hash: a tag can be moved.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build g++ clang
+          # Clang's sanitizer runtimes live in a separate, version-numbered package.
+          clang_major=$(clang --version | grep -oP 'version \K[0-9]+')
+          sudo apt-get install -y "libclang-rt-${clang_major}-dev"
+
+      - name: Tool versions
+        run: |
+          g++ --version | head -n 1
+          clang++ --version | head -n 1
+          cmake --version | head -n 1
+          ninja --version
+
+      - name: Configure
+        run: cmake --preset ${{ matrix.preset }}
+
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }}
+
+      - name: Test
+        run: ctest --preset ${{ matrix.preset }}
+
+  lint:
+    name: format and static analysis
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build clang clang-format clang-tidy
+
+      - name: clang-format
+        run: |
+          clang-format --version
+          git ls-files '*.cpp' '*.hpp' | xargs clang-format --dry-run --Werror
+
+      # clang-tidy needs compile_commands.json, which configuring produces.
+      - name: Configure for clang-tidy
+        run: cmake --preset clang-debug
+
+      - name: clang-tidy
+        run: git ls-files '*.cpp' | xargs clang-tidy -p build/clang-debug --quiet
