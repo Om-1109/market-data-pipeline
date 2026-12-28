@@ -4,6 +4,10 @@ Each record: context, decision, alternatives considered, consequences.
 Records are never deleted; a reversed decision gets a new record that
 supersedes the old one.
 
+ADR-001 to ADR-007 were written for the first design (synthetic binary messages
+over UDP, saved in the tag `archive/stage-0`). ADR-008 replaced that design.
+Records without a status line are still in force.
+
 ## ADR-001: CMake presets, one per compiler and configuration (Stage 0)
 
 - **Context:** The project must build in four configurations (debug, release,
@@ -63,6 +67,11 @@ supersedes the old one.
 
 ## ADR-005: Directory layout, `mdp/` include prefix, one library per module (Stage 0)
 
+> **Status: partly superseded by ADR-008.** No longer valid: the UDP sender and
+> `tools/feed_handler/`, and the claim that a forbidden dependency is always a
+> build error. Still valid: the `include/mdp/<module>/` layout, one library per
+> module, and the `mdp::bench` namespace.
+
 - **Context:** Initial layout given in the project brief.
 - **Decision:** Kept, with four changes: headers under `include/mdp/<module>/`;
   a `cmake/` folder; `tools/feed_handler/` (the brief had a sender but no
@@ -88,6 +97,9 @@ supersedes the old one.
 
 ## ADR-007: 8 extra hours of C++ foundations (Stage 0)
 
+> **Status: superseded by ADR-008.** The stages and the hour budget it refers to
+> belonged to the UDP design.
+
 - **Context:** Self-rated 0/3 on classes, pointers/references, templates, move
   semantics, threads and atomics. Stages 1, 2 and 9 depend on them.
 - **Decision:** Three just-in-time study blocks (4h before Stage 1, 2h before
@@ -95,3 +107,30 @@ supersedes the old one.
   exercises kept outside this repo. Total budget 84h → 92h.
 - **Alternatives:** Learn while building: turns stages into copy-paste.
 - **Consequences:** About 10% over the original budget before any overrun.
+
+## ADR-008: Real Delta Exchange India feed instead of synthetic UDP messages (Phase 1, Step 1)
+
+- **Context:** The first design generated its own binary messages and sent them
+  over UDP. Data we invent only contains the problems we thought of.
+- **Decision:** Use the public `ob_updates` WebSocket channel of Delta Exchange
+  India for BTCUSD and ETHUSD. It is free, needs no API key and works from India.
+  It sends a full snapshot, then the net changes, published every 100 ms, with a
+  sequence number to detect lost messages and a CRC32 checksum to verify the
+  resulting book. This supersedes the UDP design, the tools listed in ADR-005, and
+  ADR-007.
+- **Alternatives:** (a) Keep the synthetic UDP feed: full control and closer to
+  how exchanges distribute data internally, but nothing outside the project can
+  prove our output right. (b) Recorded exchange files such as Nasdaq ITCH: real
+  and binary, but historical, so there are no live disconnects to handle.
+- **Consequences:** Messages are JSON text over TCP, so UDP packet loss and A/B
+  line arbitration are out of the project. We depend on a service we do not
+  control: its format can change and it can go down. `docs/protocol.md` therefore
+  separates what we have seen on the live feed from what is only documented.
+  A capture is not a tick-by-tick history: a level added and removed within one
+  100 ms interval never appears, although `seq` has no gap.
+- **Correction to ADR-005:** the build does not catch a forbidden dependency. All
+  modules share `include/`, so the include compiles. Modules are static libraries,
+  which are not linked on their own, so a forbidden call also builds when the final
+  program links the other module; `mdp_unit_tests` links them all. We check
+  dependencies in review. One test program per module would catch forbidden calls,
+  but is not worth it for a single module.

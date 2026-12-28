@@ -7,12 +7,16 @@ Checks: >
   clang-analyzer-*,
   performance-*,
   portability-*,
+  -portability-avoid-pragma-once,
   modernize-use-nullptr,
   modernize-use-override,
   readability-braces-around-statements,
   readability-implicit-bool-conversion
 # bugprone-easily-swappable-parameters: off because it flags almost every
 # function taking two integers; we prevent mix-ups with strong types later.
+# portability-avoid-pragma-once: off because GCC and Clang, the only compilers we
+# support, both handle `#pragma once`; it is shorter than include guards and
+# cannot clash the way two equal guard names can.
 WarningsAsErrors: '*'
 # Only report problems in our own headers, never in GoogleTest/Benchmark.
 HeaderFilterRegex: '.*/include/mdp/.*'

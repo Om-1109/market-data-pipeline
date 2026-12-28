@@ -1,31 +1,41 @@
 # Architecture
 
-> Filled in stage by stage. Stage 0: module layout and dependency rule only.
+> Phase 1 only: foundation, recorder, message types and parser. Parts marked
+> with a later step do not exist yet.
 
-## Data flow (target)
+## Data flow
 
 ```text
-generator ──► replay file ──► udp_sender ══ line A ══╗
-                                         ══ line B ══╬══► feed handler ──► decoder ──► order book
-                                                     ║    (arbitration,
-                              retransmission/snapshot╝     gap recovery)
+Delta Exchange India          scripts/record.py         data/               tools/parse_capture
+ob_updates (WebSocket)  ──►   (Step 2)            ──►   raw capture   ──►   (Step 3)
+                                                        files               uses the C++ parser
 ```
+
+Recording and parsing are separate programs. The recorder saves each message
+unmodified, so a parser bug can be fixed and the same data parsed again.
 
 ## Modules and the dependency rule
 
-Each module is its own CMake library. A module may only use what it links to.
+Each C++ module is its own CMake library and links only the modules it may use.
 
-| Module | Responsibility | May depend on |
+| Module | Responsibility | May depend on | Status |
+|---|---|---|---|
+| `benchmark` | build info for benchmark results | — | exists |
+| `parser` | message types, JSON to typed messages, checksum | — | Step 3 |
+
+Key rule: the parser does not know where its bytes come from. It receives one
+message as text, so tests, recorded files and any other source use the same code.
+
+The build does not enforce the table above, so check it in review (see ADR-008). All
+modules share `include/`, so a forbidden `#include` compiles. A forbidden call also
+builds if the final program links the other module, as the shared test program does.
+
+## Programs
+
+| Program | Purpose | Status |
 |---|---|---|
-| `protocol` | wire format: message layouts, constants, byte order | — |
-| `decoder` | bytes → typed messages, bounds-checked | protocol |
-| `book` | limit order book (reference and optimised) | protocol |
-| `feed` | UDP I/O, A/B arbitration, gap detection, recovery | protocol, decoder |
-| `replay` | replay-file reading/writing, pacing | protocol, decoder, book |
-| `concurrency` | queues between threads | — |
-| `memory` | pools, arenas, allocation counting | — |
-| `benchmark` | build info, timing, latency histograms | — |
-
-Key rule: `book` does not know about the network. It receives decoded messages
-from whoever calls it (feed handler, replay engine or tests), which is what
-makes it testable in isolation.
+| `tools/build_info` | prints compiler and build settings | exists |
+| `scripts/env_report.sh` | prints machine and toolchain details | exists |
+| `scripts/record.py` | records the live feed to files | Step 2 |
+| `scripts/verify_capture.py` | counts messages, gaps and disconnects in a capture | Step 2 |
+| `tools/parse_capture` | parses a capture, counts messages and errors | Step 3 |
