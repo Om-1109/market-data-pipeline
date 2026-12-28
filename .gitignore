@@ -8,6 +8,9 @@ compile_commands.json
 # Personal CMake presets (each developer's local tweaks) stay out of the repo
 CMakeUserPresets.json
 
+# Python virtual environment for scripts/
+.venv/
+
 # Editor and tool caches
 .vscode/
 .idea/

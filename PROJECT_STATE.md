@@ -3,66 +3,96 @@
 Paste this file into a new chat to continue. It is the source of truth, not
 chat memory.
 
+**Project:** a C++20 order book pipeline on real data from Delta Exchange India.
+It replaces the old design (synthetic binary messages over UDP), which is saved
+in the tag `archive/stage-0`. See ADR-008 in `docs/decisions.md`.
+
 ## Rules (short form)
 
-1. One stage at a time; stop after each stage and wait for Om's approval.
-2. Teach before implementing: what, why it exists in trading, where it fits, concepts, example, design.
+1. One step at a time; stop after each step and wait for Om's approval. Show a
+   plan and get approval before writing code.
+2. After each step, report: what changed, the exact verify command, and the 2-3
+   C++ ideas Om must understand.
 3. Small readable C++20; comments explain WHY; explain every advanced feature when it first appears.
 4. Compile and test everything; show real output; untested code is marked UNTESTED.
 5. Correctness before optimisation: bottleneck → hypothesis → benchmark → change → re-benchmark → record.
 6. Record significant design choices in docs/decisions.md (context, decision, alternatives, consequences).
 7. Be honest: say when Om is wrong, when code is buggy (with root cause), when an optimisation is unneeded.
-8. Dependencies: standard library, GoogleTest, Google Benchmark, HdrHistogram only. No Boost without approval.
+8. Dependencies: standard library, GoogleTest, Google Benchmark, HdrHistogram and simdjson for C++;
+   `websockets` for Python. All pinned. No Boost without approval.
 9. Docs as we go: README, architecture, decisions, bugs, protocol, benchmark-results.
-10. Make Om think: predictions, exercises, quizzes; withhold quiz answers until Om has tried.
+10. Make Om think. Quizzes and exercises only when Om asks for them.
 11. Prices and quantities are integers, never floating point.
 12. Never invent specs, test results, benchmark numbers or exchange behaviour; verify first.
-13. Om writes first, Claude reviews strictly: Stage 2 (reference book), Stage 6 (gap recovery), Stage 9 mutex queue.
+    If real data disagrees with the design, stop and show the raw message.
+13. Om writes `parse_decimal()` by hand. Claude declares it, writes its failing tests and a stub
+    that returns an error, then reviews Om's version.
 14. Every benchmark result states machine, power mode, flags, background load, number of runs.
 15. No number goes on the resume without its measurement conditions.
-16. One commit per finished stage, message written by Om after a suggested subject; tag stage-N.
-17. Effort hint at each stage start: high for Stages 2, 6, 8, 9 and hard bugs; medium otherwise.
-18. Over budget by >25% → propose cuts in order: Stage 11 real data (one day, one instrument),
-    then ITCH, then Stage 10 down to two optimisations, then extra fuzzing.
-    Never cut: reference book, differential testing, gap-recovery tests, SPSC stress test + TSan.
-19. Stage end format: built / fit / files / commands / test results / decisions / learning
-    checklist / 3 quiz questions / 1 deliberate-failure exercise / next-stage preview
-    (+5 interview questions after stages 2, 4, 6, 8, 10, 12).
+16. Om does every commit, push and merge; Claude never does. One branch per step.
+17. Never delete files or history without asking Om.
+18. Plain Claude Code only: file editing, bash, git and gh. No MCP servers, plugins, skills or subagents.
+19. No code "for later". A folder exists only once it has a real file in it.
 
-## Current stage
+## Phase 1
 
-**Stage 0: environment and setup. In progress.**
+| Step | Branch | Content | Status |
+|---|---|---|---|
+| 1 | `chore/foundation` | foundation, CI, docs for the new design | built, waiting for Om's review |
+| 2 | `feat/recorder` | `scripts/record.py`, `scripts/verify_capture.py` | not started |
+| 3 | `feat/parser` | message types, parser, checksum, `tools/parse_capture` | not started |
+
+**Out of scope for Phase 1:** order book, applying diffs, threads, ring buffer,
+binary log, new benchmarks, fuzz targets, C++ WebSocket client, stats.
+
+**Phase 1 is done when:**
+
+- CI is green on GCC and Clang, with ASan/UBSan.
+- `parse_capture` processes 24 hours of Om's recorded data with zero parse errors.
+- Every test required for the parser exists and passes.
+- `docs/decisions.md` says why this feed (done, ADR-008), why integer prices, why
+  simdjson, and why the raw capture is stored unmodified.
+
+**Agreed for later steps**
+
+- Step 2: create the Python environment with `uv venv` (`python3 -m venv` fails on the laptop: no `ensurepip`).
+- Step 3: write the types and the `parse_decimal()` tests first, then stop for Om to implement it.
+- Step 3: the parser is a small class, because it holds the decimals per symbol and a reused buffer.
+- Step 3: `parse_capture` lives in `tools/parse_capture/`.
 
 ## Done
 
-- Repo structure, CMake build (C++20, strict warnings as errors), 8 presets
+- CMake build (C++20, strict warnings as errors on our targets only), 8 presets
   (gcc/clang × debug, release, asan-ubsan, tsan), FetchContent deps pinned by commit.
-- Minimal code: `mdp::bench::build_info()` library, `mdp_build_info` tool,
-  3 GoogleTest tests, 1 scaffold Google Benchmark.
-- In the cloud container: all 8 presets build with 0 warnings, all tests pass;
-  ASan, UBSan and TSan each proven to catch a deliberate bug with both compilers.
-- clang-format and clang-tidy clean (clang 18).
-- CI workflow written (`.github/workflows/ci.yml`), `scripts/env_report.sh`, docs outlines, ADR-001..007.
+- `mdp::bench::build_info()` library, `mdp_build_info` tool, 3 GoogleTest tests,
+  1 scaffold Google Benchmark, `scripts/env_report.sh`.
+- All 8 presets build and pass their tests on Om's laptop.
+- UBSan fails the test run, not just prints: checked with a deliberate signed
+  overflow under gcc-asan-ubsan and clang-asan-ubsan.
+- clang-format and clang-tidy clean (version 21).
 
 ## Broken or unverified
 
-- CI: first run pending (see commit `Stage 0: build system...`).
-- Nothing yet verified on Om's laptop (GCC 15.2, Clang 21.1, CMake 4.2).
-- perf part of `scripts/env_report.sh` is UNTESTED against real perf output.
+- CI is not green yet. The only run (2026-12-06, old commit) passed all 8 build
+  jobs and failed lint; the cause is fixed (ENV-002 in `docs/bugs.md`), but CI has
+  not run since. It runs on pull requests and on pushes to `main`, not on other pushes.
+- The perf part of `scripts/env_report.sh` is UNTESTED against real perf output.
+- Feed: `seq`, `cs`, bids and the update message are not yet confirmed on live
+  data (`docs/protocol.md`).
 
 ## Next three tasks
 
-1. Check the first CI run; fix any failing job (show the real error first).
-2. Om: clone in WSL2, build + test all 8 presets, run benchmark, env_report.sh, perf check.
-3. Stage 0 quiz + deliberate-failure exercise, tag stage-0; then C++ foundations block 1 (4h).
+1. Om: review Step 1, commit, push `chore/foundation`, open the PR, check that CI is green.
+2. Step 2, only after Om's approval: the recorder.
+3. Start the 24-hour recording as soon as Step 2 is approved; Step 3 needs it.
 
-## Time log (budget: 92h incl. 8h C++ foundations)
+## Time log
 
-Log real hours per stage. Om's instruction: no budget warnings or cut proposals until after Stage 2.
+Real hours per step.
 
-| Stage | Budget | Actual |
-|---|---|---|
-| 0 | 3h | in progress |
+| Step | Actual |
+|---|---|
+| 1 | in progress |
 
 ## Environment
 
@@ -70,9 +100,10 @@ Log real hours per stage. Om's instruction: no budget warnings or cut proposals 
 - Windows + WSL2, Ubuntu 26.04.1 LTS, kernel 6.6.87.2-microsoft-standard-WSL2
 - Intel Core i5-13420H: 4 P-cores (2 threads each, up to 4.6 GHz) + 4 E-cores
   (up to 3.4 GHz) = 12 threads. WSL2 shows a virtual 6 cores × 2 threads.
-- 7.6 GiB RAM visible to WSL2
+- About 10.7 GiB RAM visible to WSL2
 - GCC 15.2.0, Clang 21.1.8, CMake 4.2.3, Ninja 1.13.2, clang-format/tidy 21.1.8, gdb 17.1, git 2.53.0
-- perf: not installed yet. Hardware counters in WSL2 probably unavailable (to verify).
+- Python 3.14.4, uv
+- perf: not installed. Hardware counters in WSL2 probably unavailable (to verify).
 - Benchmarks plugged in, Windows best-performance power mode.
 - Measurement limits: Windows schedules WSL2 vCPUs onto P- or E-cores (Linux
   pinning does not pin physical cores); CPU frequency controlled by Windows;

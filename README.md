@@ -1,14 +1,19 @@
 # market-data-pipeline
 
-A C++20 market-data pipeline inspired by electronic-trading infrastructure. It
-receives exchange-style binary messages over UDP, decodes them, maintains a
-limit order book, recovers from packet loss, replays recorded data and
-measures latency.
+A C++20 order book pipeline fed by real market data: the public `ob_updates`
+WebSocket channel of Delta Exchange India (BTCUSD and ETHUSD, no API key).
 
-It is **not** a trading bot: it produces the market view that strategies would
-consume.
+Phase 1 covers the first part of the pipeline:
 
-> **Status:** Stage 0 (project setup). No market-data code yet. See
+1. **Foundation:** build system, sanitizers, CI, docs.
+2. **Recorder:** a Python script that saves every message exactly as received.
+3. **Parser:** C++ code that turns recorded messages into typed structs, with
+   integer prices and no floating point.
+
+Building the order book itself is not part of Phase 1. This is **not** a trading
+bot: it only reads public data.
+
+> **Status:** Phase 1, Step 1 (foundation). No market-data code yet. See
 > [PROJECT_STATE.md](PROJECT_STATE.md) for progress.
 
 ## Prerequisites
@@ -17,12 +22,12 @@ Linux or WSL2 with:
 
 | Tool | Tested with | Purpose |
 |---|---|---|
-| GCC (`g++`) | 13.3 | compiler |
-| Clang (`clang++`) | 18.1 | second compiler, sanitizers, fuzzing |
+| GCC (`g++`) | 13.3, 15.2 | compiler |
+| Clang (`clang++`) | 18.1, 21.1 | second compiler, sanitizers |
 | `libclang-rt-<N>-dev` | matching Clang | Clang's sanitizer runtimes (separate package on Ubuntu) |
-| CMake | 3.28 (needs ≥ 3.25) | build configuration |
-| Ninja | 1.11 | build tool CMake drives |
-| clang-format, clang-tidy | 18.1 | formatting, static analysis |
+| CMake | 3.28, 4.2 (needs ≥ 3.25) | build configuration |
+| Ninja | 1.11, 1.13 | build tool CMake drives |
+| clang-format, clang-tidy | 18.1, 21.1 | formatting, static analysis |
 
 "Tested with" lists only versions on which every preset has actually been
 built and tested. Newer versions are expected to work; they are added once verified.
@@ -70,6 +75,25 @@ ctest --preset gcc-debug
 
 Build output goes to `build/<preset>/`. List all presets with `cmake --list-presets`.
 
+Build and test all 8 presets. It stops at the first failure, names the preset
+and exits non-zero:
+
+```bash
+( for p in {gcc,clang}-{debug,release,asan-ubsan,tsan}; do
+    cmake --preset "$p" && cmake --build --preset "$p" && ctest --preset "$p" ||
+      { echo "FAILED: $p"; exit 1; }
+  done
+  echo "ALL 8 PRESETS PASSED" )
+```
+
+The same formatting and static-analysis checks as CI (needs the `clang-debug` build).
+`-co --exclude-standard` includes new files that are not yet added to git:
+
+```bash
+git ls-files -co --exclude-standard '*.cpp' '*.hpp' | xargs clang-format --dry-run --Werror &&
+  git ls-files -co --exclude-standard '*.cpp' | xargs clang-tidy -p build/clang-debug --quiet
+```
+
 Other useful commands:
 
 ```bash
@@ -86,18 +110,20 @@ scripts/env_report.sh build/gcc-release
 |---|---|
 | `include/mdp/<module>/` | public headers, included as `"mdp/<module>/x.hpp"` |
 | `src/<module>/` | implementation files; one CMake library per module |
-| `tools/` | executables: generator, UDP sender, feed handler, replay, converter |
-| `tests/` | unit, integration, property, differential and fuzz tests |
-| `bench/` | micro-benchmarks and the end-to-end latency harness |
-| `scripts/` | helper scripts (environment report, benchmark runs) |
+| `tools/` | executables (now: `mdp_build_info`, which prints build settings) |
+| `tests/` | unit tests |
+| `bench/` | micro-benchmarks (now: a scaffold that proves Google Benchmark works) |
+| `scripts/` | helper scripts (now: the environment report) |
 | `cmake/` | warning, sanitizer and dependency settings |
-| `docs/` | architecture, protocol, decisions, bug log, benchmark results |
-| `data/samples/` | small sample replay files (large data is git-ignored) |
+| `docs/` | architecture, feed protocol, decisions, bug log, benchmark results |
+
+A folder exists only once it has a real file in it. Recorded data goes to `data/`,
+which is git-ignored except for `data/samples/`.
 
 ## Documentation
 
 - [Architecture](docs/architecture.md)
-- [Protocol](docs/protocol.md)
+- [Feed protocol](docs/protocol.md)
 - [Design decisions](docs/decisions.md)
 - [Bug log](docs/bugs.md)
 - [Benchmark results](docs/benchmark-results.md)

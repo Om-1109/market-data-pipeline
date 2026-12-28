@@ -19,3 +19,9 @@ No bugs yet.
   (`cannot find libclang_rt.asan-x86_64.a`). Cause: Ubuntu packages Clang's
   sanitizer runtimes separately in `libclang-rt-<N>-dev`. Fix: install that
   package; added to README prerequisites and CI.
+- **ENV-002 (Phase 1, Step 1):** the only CI run so far (2026-12-06) failed in the
+  lint job; the 8 build jobs passed. Cause: CI's clang-tidy 21 has a check that
+  version 18, used to write the code, did not report:
+  `portability-avoid-pragma-once`. `.clang-tidy` enables all of `portability-*` as
+  errors, so the new check failed the job. Fix: that one check is disabled in
+  `.clang-tidy`, with the reason.
