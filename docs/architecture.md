@@ -7,9 +7,11 @@
 
 ```text
 Delta Exchange India          scripts/record.py         data/               tools/parse_capture
-ob_updates (WebSocket)  ──►   (Step 2)            ──►   raw capture   ──►   (Step 3)
+ob_updates (WebSocket)  ──►                       ──►   raw capture   ──►   (Step 3)
                                                         files               uses the C++ parser
 ```
+
+`scripts/capture.py` defines the format of the raw capture files.
 
 Recording and parsing are separate programs. The recorder saves each message
 unmodified, so a parser bug can be fixed and the same data parsed again.
@@ -36,6 +38,6 @@ builds if the final program links the other module, as the shared test program d
 |---|---|---|
 | `tools/build_info` | prints compiler and build settings | exists |
 | `scripts/env_report.sh` | prints machine and toolchain details | exists |
-| `scripts/record.py` | records the live feed to files | Step 2 |
-| `scripts/verify_capture.py` | counts messages, gaps and disconnects in a capture | Step 2 |
+| `scripts/record.py` | records the live feed to files | exists |
+| `scripts/verify_capture.py` | checks a capture: messages, gaps, disconnects, checksums, formats | exists |
 | `tools/parse_capture` | parses a capture, counts messages and errors | Step 3 |

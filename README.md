@@ -13,7 +13,7 @@ Phase 1 covers the first part of the pipeline:
 Building the order book itself is not part of Phase 1. This is **not** a trading
 bot: it only reads public data.
 
-> **Status:** Phase 1, Step 1 (foundation). No market-data code yet. See
+> **Status:** the recorder works; the parser is next. See
 > [PROJECT_STATE.md](PROJECT_STATE.md) for progress.
 
 ## Prerequisites
@@ -28,6 +28,8 @@ Linux or WSL2 with:
 | CMake | 3.28, 4.2 (needs ≥ 3.25) | build configuration |
 | Ninja | 1.11, 1.13 | build tool CMake drives |
 | clang-format, clang-tidy | 18.1, 21.1 | formatting, static analysis |
+| Python | 3.14 (needs ≥ 3.11) | recorder and analysis scripts |
+| [uv](https://docs.astral.sh/uv/) | 0.14 | creates the Python environment |
 
 "Tested with" lists only versions on which every preset has actually been
 built and tested. Newer versions are expected to work; they are added once verified.
@@ -104,6 +106,42 @@ Other useful commands:
 scripts/env_report.sh build/gcc-release
 ```
 
+## Record live data
+
+Create the Python environment once:
+
+```bash
+uv venv --python 3.14 && uv pip install -r scripts/requirements.txt
+```
+
+Record until you press Ctrl+C (`scripts/record.py BTCUSD` records only that symbol):
+
+```bash
+.venv/bin/python scripts/record.py
+```
+
+Record for a fixed time, here 24 hours. Keep the laptop plugged in and awake:
+
+```bash
+timeout --preserve-status -s INT 24h .venv/bin/python scripts/record.py
+```
+
+Files go to `data/raw/`, one per UTC hour, compressed once closed. They stay on your
+machine: Delta's terms of use restrict republishing its data, so git ignores them.
+
+Check what was recorded. The command exits non-zero if it finds a problem. It also covers
+a `.tsv` file, which is either still being written or was left behind by a crash:
+
+```bash
+.venv/bin/python scripts/verify_capture.py data/raw/ob_updates_*
+```
+
+Test the scripts against a fake exchange on your own machine:
+
+```bash
+.venv/bin/python -m unittest discover -s tests/python
+```
+
 ## Repository layout
 
 | Path | Contents |
@@ -111,9 +149,9 @@ scripts/env_report.sh build/gcc-release
 | `include/mdp/<module>/` | public headers, included as `"mdp/<module>/x.hpp"` |
 | `src/<module>/` | implementation files; one CMake library per module |
 | `tools/` | executables (now: `mdp_build_info`, which prints build settings) |
-| `tests/` | unit tests |
+| `tests/unit/`, `tests/python/` | tests of the C++ code and of the scripts |
 | `bench/` | micro-benchmarks (now: a scaffold that proves Google Benchmark works) |
-| `scripts/` | helper scripts (now: the environment report) |
+| `scripts/` | recorder, capture checker, environment report |
 | `cmake/` | warning, sanitizer and dependency settings |
 | `docs/` | architecture, feed protocol, decisions, bug log, benchmark results |
 
