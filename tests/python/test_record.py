@@ -781,6 +781,48 @@ class SignalTest(unittest.IsolatedAsyncioTestCase):
     async def test_kill(self):
         await self.assert_stops_cleanly(signal.SIGTERM)
 
+    async def test_closed_terminal(self):
+        await self.assert_stops_cleanly(signal.SIGHUP)
+
+    async def test_nohup_keeps_recording_when_the_terminal_closes(self):
+        def like_nohup():
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+        async with FakeExchange(healthy) as exchange:
+            process = await self.start(exchange, before_start=like_nohup)
+            await self.until_receiving(exchange)
+            process.send_signal(signal.SIGHUP)
+            await asyncio.sleep(0.5)
+            self.assertIsNone(process.returncode, "it must still be running")
+            process.send_signal(signal.SIGTERM)
+            await asyncio.wait_for(process.communicate(), 10)
+        self.assertEqual(process.returncode, 0)
+
+    async def test_a_second_recorder_in_the_same_folder_exits_with_an_error(self):
+        async with FakeExchange(healthy) as exchange:
+            first = await self.start(exchange)
+            await self.until_receiving(exchange)
+            second = await self.start(exchange)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(second.wait(), 5)
+            stopped_by_itself = second.returncode
+            if stopped_by_itself is None:
+                second.kill()
+            _, log = await second.communicate()
+            files = list(self.directory.iterdir())
+            self.assertIsNone(first.returncode, "the first recorder must not be disturbed")
+            first.kill()  # even a killed recorder must not leave the folder locked
+            await first.communicate()
+            third = await self.start(exchange)
+            await asyncio.sleep(1)
+            self.assertIsNone(third.returncode)
+            third.send_signal(signal.SIGINT)
+            await third.communicate()
+        self.assertEqual(stopped_by_itself, 1)
+        self.assertIn(b"another recorder is already writing to", log)
+        self.assertNotIn(b"Traceback", log)
+        self.assertEqual(len(files), 1)
+
     async def test_ctrl_c_when_started_in_the_background(self):
         # A shell starts background jobs with SIGINT ignored, and Python then leaves it ignored.
         def like_a_shell():

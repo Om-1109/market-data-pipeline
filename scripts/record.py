@@ -4,7 +4,7 @@
     .venv/bin/python scripts/record.py [SYMBOL ...]        default: BTCUSD ETHUSD
 
 Files go to data/raw/, one per UTC hour, and are compressed once closed. Stop with Ctrl+C or
-`kill`. scripts/capture.py describes the line format.
+`kill`; closing the terminal also stops it cleanly. scripts/capture.py describes the line format.
 
 Each message is written exactly as received BEFORE it is interpreted, so a surprise in the feed
 or a bug in this file cannot lose data.
@@ -13,6 +13,7 @@ or a bug in this file cannot lose data.
 import argparse
 import asyncio
 import contextlib
+import fcntl
 import json
 import logging
 import os
@@ -60,7 +61,7 @@ class Timing:
 
 
 class StopRequested(Exception):
-    """Ctrl+C or kill."""
+    """Ctrl+C, kill, or a closed terminal."""
 
 
 class ConnectionLost(Exception):
@@ -436,6 +437,22 @@ def symbol_name(text: str) -> str:
     return text
 
 
+def lock(directory: Path) -> int | None:
+    """Reserves the folder for this process. None: another recorder is using it.
+
+    Two recorders in one folder would mix their files. The lock is on the folder itself, so there
+    is no lock file to clean up, and the system releases it however this process ends.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    folder = os.open(directory, os.O_RDONLY)
+    try:
+        fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(folder)
+        return None
+    return folder
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Record Delta Exchange India's order book feed.")
     parser.add_argument("symbols", nargs="*", type=symbol_name, default=["BTCUSD", "ETHUSD"])
@@ -447,19 +464,27 @@ def main() -> int:
     logging.basicConfig(format="%(asctime)sZ %(levelname)s %(message)s", level=logging.INFO)
     logging.getLogger("websockets").setLevel(logging.WARNING)
 
+    if lock(args.out) is None:  # otherwise the lock is held until this process ends
+        log.error("another recorder is already writing to %s; stop it or use --out", args.out)
+        return 1
+
     recorder = Recorder(list(dict.fromkeys(args.symbols)), args.out, args.url)
     exit_code = 0
+    stop_signals = [signal.SIGINT, signal.SIGTERM]
+    # SIGHUP means that the terminal was closed. nohup starts us with it ignored: respect that.
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+        stop_signals.append(signal.SIGHUP)
 
     async def record() -> None:
         # Our own handlers, because a job started in the background begins with SIGINT ignored.
-        for signum in (signal.SIGINT, signal.SIGTERM):
+        for signum in stop_signals:
             asyncio.get_running_loop().add_signal_handler(signum, recorder.stop)
         log.info("recording %s to %s", " ".join(recorder.symbols), args.out)
         try:
             await recorder.run()
         finally:
             # A second Ctrl+C must not kill Python in its last moments and spoil the exit code.
-            for signum in (signal.SIGINT, signal.SIGTERM):
+            for signum in stop_signals:
                 asyncio.get_running_loop().remove_signal_handler(signum)
                 signal.signal(signum, signal.SIG_IGN)
 
