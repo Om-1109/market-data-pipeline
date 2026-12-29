@@ -26,7 +26,14 @@ from fake_exchange import (
 
 import record
 from capture import CONNECT, DISCONNECT, ESCAPED, read_entries, unescape
-from record import HOUR_NS, CaptureWriter, Recorder, SubscriptionProblem, Timing
+from record import (
+    HOUR_NS,
+    CaptureWriter,
+    Recorder,
+    Subscription,
+    SubscriptionProblem,
+    Timing,
+)
 
 FAST = Timing(
     heartbeat_timeout=0.6,
@@ -165,6 +172,25 @@ class RecorderTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("frozen", logs.output[0])
         saved = [p for p in self.payloads() if b'"update"' in p]
         self.assertEqual(saved, [text.encode() for text in waiting])
+
+    async def test_a_freeze_while_waiting_for_a_snapshot_loses_nothing(self):
+        waiting = [update("BTCUSD", seq) for seq in range(16, 60)]
+
+        async def script(client):
+            await client.accept(seq=10)
+            await client.send(update("BTCUSD", 15))  # a gap: the recorder subscribes again
+            symbols = await client.expect_subscribe()
+            await asyncio.sleep(0.05)
+            await client.send(ack(*symbols), snapshot("BTCUSD", 15), *waiting)
+            time.sleep(FAST.heartbeat_timeout + 1.5)
+            await client.stay_alive()
+
+        async with FakeExchange(script) as exchange:
+            with self.assertLogs("record", "WARNING"):
+                async with self.recording(exchange) as (recorder, until):
+                    await until(lambda: waiting[-1].encode() in self.written(recorder))
+                    self.assertEqual(recorder.connections, 1)
+        self.assertEqual(exchange.requests.count(("subscribe", ["BTCUSD"])), 2)
 
     async def test_a_connection_that_died_while_the_recorder_was_frozen_is_replaced(self):
         async def script(client):
@@ -365,6 +391,7 @@ class RecorderTest(unittest.IsolatedAsyncioTestCase):
         t = Timing()
         self.assertEqual((t.heartbeat_timeout, t.snapshot_timeout, t.stats_every), (35, 30, 60))
         self.assertEqual((t.ack_timeout, t.resubscribe_delay), (10, 5))
+        self.assertEqual((t.quiet_after, t.longest_quiet), (60, 3600))
         self.assertLessEqual(t.sync_every, 5)
 
     # --- gaps and server errors
@@ -600,6 +627,115 @@ class RecorderTest(unittest.IsolatedAsyncioTestCase):
                 await until(lambda: recorder.messages > 4)
                 await asyncio.sleep(1.5 * FAST.ack_timeout)
                 self.assertEqual(recorder.connections, 1)
+
+    async def assert_healthy_symbol_survives(self, reply: list[str], expected: str):
+        """After a reconnect, ETHUSD fails twice and then works. BTCUSD must not notice."""
+
+        async def script(client):
+            await client.expect_subscribe()
+            await client.send(*reply, snapshot("BTCUSD", 1))
+
+            async def answer_retries():
+                await client.expect_subscribe()
+                await client.send(*reply)
+                await client.accept(seq=900)
+
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(answer_retries())
+                tasks.create_task(client.stay_alive())
+
+        async with FakeExchange(closes, script) as exchange:
+            with self.assertLogs("record", "WARNING") as logs:
+                async with self.recording(exchange, ["BTCUSD", "ETHUSD"]) as (recorder, until):
+                    await until(lambda: snapshot("ETHUSD", 900).encode() in self.written(recorder))
+                    self.assertEqual(recorder.connections, 2)
+        failures = [line for line in logs.output if "SUBSCRIPTION FAILED for ETHUSD" in line]
+        self.assertEqual(len(failures), 2)
+        self.assertIn(expected, failures[0])
+        self.assertIn("asking again in 0.1 s", failures[0])
+        self.assertIn("asking again in 0.2 s", failures[1])  # backoff
+        self.assertNotIn(("unsubscribe", ["BTCUSD"]), exchange.requests)
+
+    async def test_an_unacknowledged_symbol_does_not_stop_the_others(self):
+        await self.assert_healthy_symbol_survives(
+            [ack("BTCUSD")], "no acknowledgement for ETHUSD within 0.4 s"
+        )
+
+    async def test_a_rejected_symbol_does_not_stop_the_others(self):
+        # The rejection comes before the snapshot of the healthy symbol.
+        await self.assert_healthy_symbol_survives(
+            [ack("BTCUSD"), rejection("delisted")], "rejected by the server: ob_updates: delisted"
+        )
+
+    async def test_backoff_of_a_symbol_is_limited_and_restarts_after_a_snapshot(self):
+        recorder = Recorder(["ETHUSD"], self.directory)
+        sub = recorder._subscriptions["ETHUSD"] = Subscription()
+        delays = []
+        with self.assertLogs("record", "ERROR"):
+            for _ in range(6):
+                recorder._retry_symbol("ETHUSD", "made-up", 1000)
+                delays.append(sub.resubscribe_at - 1000)
+            self.assertEqual(delays, [5, 10, 20, 40, 60, 60])
+            recorder._on_book({"action": "snapshot", "sy": "ETHUSD", "seq": 1})
+            self.assertIsNone(sub.resubscribe_at)
+            recorder._retry_symbol("ETHUSD", "made-up", 1000)
+        self.assertEqual(sub.resubscribe_at, 1005)
+
+    # --- a symbol without updates
+
+    async def test_a_quiet_symbol_is_resubscribed_less_and_less_often(self):
+        times = []
+
+        async def script(client):
+            await client.expect_subscribe()
+            await client.send(ack("BTCUSD", "ETHUSD"), snapshot("BTCUSD", 1), snapshot("ETHUSD", 5))
+            times.append(time.monotonic())
+
+            async def answer_quiet_symbol():
+                for _ in range(3):
+                    await client.accept(seq=5)
+                    times.append(time.monotonic())
+
+            async def busy_symbol():
+                for seq in range(2, 100_000):
+                    await client.send(update("BTCUSD", seq), HEARTBEAT)
+                    await asyncio.sleep(0.02)
+
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(answer_quiet_symbol())
+                tasks.create_task(busy_symbol())
+
+        timing = dataclasses.replace(FAST, quiet_after=0.3, longest_quiet=0.6)
+        async with FakeExchange(script) as exchange:
+            with self.assertLogs("record", "WARNING") as logs:
+                async with self.recording(exchange, ["BTCUSD", "ETHUSD"], timing) as (recorder, until):
+                    await until(lambda: len(times) == 4)
+                    self.assertEqual(recorder.connections, 1)
+        waits = [b - a for a, b in zip(times, times[1:])]
+        for wait, expected in zip(waits, [0.3, 0.6, 0.6]):
+            self.assertGreater(wait, expected - 0.02)
+            self.assertLess(wait, expected + 0.25)
+        self.assertIn("no update for ETHUSD for 0.3 s", logs.output[0])
+        self.assertEqual(len(logs.output), 3)
+        self.assertNotIn(("unsubscribe", ["BTCUSD"]), exchange.requests)
+
+    async def test_quiet_limit_restarts_only_after_a_busy_time(self):
+        recorder = Recorder(["ETHUSD"], self.directory)
+        sub = recorder._subscriptions["ETHUSD"] = Subscription(quiet_limit=240, has_snapshot=True)
+        with mock.patch.object(record.time, "monotonic") as clock:
+
+            def updates(start, stop, step):
+                for now in range(start, stop, step):
+                    clock.return_value = now
+                    seq = (sub.last_seq or 0) + 1
+                    recorder._on_book({"action": "update", "sy": "ETHUSD", "seq": seq})
+
+            updates(1000, 5000, 90)  # always just over a minute apart: this is normal for it
+            self.assertEqual(sub.quiet_limit, 240)
+            updates(5000, 5200, 1)  # busy, but not yet for long enough
+            self.assertEqual(sub.quiet_limit, 240)
+            updates(5200, 5400, 1)
+            self.assertEqual(sub.quiet_limit, 60)
 
     async def test_rejection_after_a_reconnect_is_logged_and_retried(self):
         async def rejects(client):

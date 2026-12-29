@@ -49,6 +49,9 @@ class Timing:
     ack_timeout: float = 10
     snapshot_timeout: float = 30
     resubscribe_delay: float = 5  # after a server error, and between resubscribes of one symbol
+    longest_symbol_retry: float = 60  # the delay above doubles up to this while a symbol fails
+    quiet_after: float = 60  # no update for one symbol: it may be quiet, or lost. Ask again...
+    longest_quiet: float = 3600  # ...but double the wait each time, up to this
     first_retry: float = 1  # doubles with each failed connection...
     longest_retry: float = 60  # ...up to this
     healthy_after: float = 60  # a connection that lasted this long resets the doubling
@@ -73,7 +76,7 @@ class ConnectionLost(Exception):
 
 
 class SubscriptionProblem(Exception):
-    """A symbol was rejected or not acknowledged. Fatal at startup, retried later."""
+    """A symbol was rejected or not acknowledged at startup. Fatal."""
 
 
 class CaptureWriter:
@@ -152,15 +155,35 @@ class Subscription:
     """What we know about one symbol on the current connection. Times are time.monotonic()."""
 
     subscribed_at: float = 0
-    is_retry: bool = False  # subscribed again after a gap or a server error
+    failures: int = 0  # in a row, without a snapshot in between
     has_snapshot: bool = False
     last_seq: int | None = None
     ack_due: float | None = None
     snapshot_due: float | None = None
     resubscribe_at: float | None = None
+    # For noticing that a symbol went silent while the others go on.
+    last_book: float = 0  # last snapshot or update
+    last_update: float = 0
+    busy_since: float = 0  # since then, updates never stopped for long
+    quiet_limit: float = 0
+
+    def quiet_at(self) -> float | None:
+        watching = self.has_snapshot and self.resubscribe_at is None
+        return self.last_book + self.quiet_limit if watching else None
+
+    def deadlines(self) -> list[float]:
+        """When we give up waiting for the exchange."""
+        return [t for t in (self.ack_due, self.snapshot_due, self.quiet_at()) if t is not None]
 
     def timers(self) -> list[float]:
-        return [t for t in (self.ack_due, self.snapshot_due, self.resubscribe_at) if t is not None]
+        return self.deadlines() + ([] if self.resubscribe_at is None else [self.resubscribe_at])
+
+    def postpone(self, soon: float) -> None:
+        if self.ack_due is not None:
+            self.ack_due = max(self.ack_due, soon)
+        if self.snapshot_due is not None:
+            self.snapshot_due = max(self.snapshot_due, soon)
+        self.last_book = max(self.last_book, soon - self.quiet_limit)
 
 
 def request(kind: str, symbols: list[str]) -> str:
@@ -236,12 +259,6 @@ class Recorder:
                 await self._record_connection()
             except ConnectionLost as lost:
                 reason, retry_after = str(lost), lost.retry_after
-            except SubscriptionProblem as problem:
-                # At startup this is a mistake to fix now. Later it is probably a short problem
-                # at the exchange, and stopping would end a long recording.
-                if not self._subscribed_once:
-                    raise
-                reason = f"SUBSCRIPTION FAILED: {problem}"
             lasted = time.monotonic() - started
             failures = 1 if lasted >= self.timing.healthy_after else failures + 1
             delay = self._backoff(failures) if retry_after is None else retry_after
@@ -290,7 +307,9 @@ class Recorder:
 
     async def _receive(self, ws: ClientConnection) -> None:
         self._heartbeat_due = time.monotonic() + self.timing.heartbeat_timeout
-        self._subscriptions = {symbol: Subscription() for symbol in self.symbols}
+        self._subscriptions = {
+            symbol: Subscription(quiet_limit=self.timing.quiet_after) for symbol in self.symbols
+        }
         await ws.send(json.dumps({"type": "enable_heartbeat"}))
         await self._subscribe(ws, self.symbols)
         while True:
@@ -309,16 +328,15 @@ class Recorder:
 
         They may include the heartbeats that we seem to miss, so read them before giving up.
         """
-        acks = [sub.ack_due for sub in self._subscriptions.values() if sub.ack_due is not None]
-        late = now - min(acks + [self._heartbeat_due])
+        subscriptions = self._subscriptions.values()
+        late = now - min([t for sub in subscriptions for t in sub.deadlines()] + [self._heartbeat_due])
         if late < self.timing.frozen_after:
             return
         log.warning("the recorder was frozen, a timer is %.0f s late; checking the connection", late)
         soon = now + self.timing.resubscribe_delay
         self._heartbeat_due = max(self._heartbeat_due, soon)
-        for sub in self._subscriptions.values():
-            if sub.ack_due is not None:
-                sub.ack_due = max(sub.ack_due, soon)
+        for sub in subscriptions:
+            sub.postpone(soon)
 
     async def _subscribe(self, ws: ClientConnection, symbols: list[str], again=False) -> None:
         if again:
@@ -327,14 +345,29 @@ class Recorder:
             await ws.send(request("unsubscribe", symbols))
         await ws.send(request("subscribe", symbols))
         now = time.monotonic()
-        for symbol in symbols:
-            self._subscriptions[symbol] = Subscription(
-                subscribed_at=now,
-                is_retry=again,
-                last_seq=self._subscriptions[symbol].last_seq,
-                ack_due=now + self.timing.ack_timeout,
-                snapshot_due=now + self.timing.snapshot_timeout,
-            )
+        for sub in [self._subscriptions[symbol] for symbol in symbols]:
+            sub.subscribed_at = now
+            sub.has_snapshot = False
+            sub.resubscribe_at = None
+            sub.ack_due = now + self.timing.ack_timeout
+            sub.snapshot_due = now + self.timing.snapshot_timeout
+
+    def _retry_symbol(self, symbol: str, problem: str, now: float) -> None:
+        """Asks for one symbol again later, and later each time. The others are not disturbed."""
+        sub = self._subscriptions[symbol]
+        sub.failures += 1
+        delay = min(
+            self.timing.longest_symbol_retry,
+            self.timing.resubscribe_delay * 2.0 ** min(sub.failures - 1, 30),
+        )
+        sub.ack_due = sub.snapshot_due = None
+        sub.resubscribe_at = now + delay
+        log.error("%s; asking again in %.1f s", problem, delay)
+
+    def _reconnect_if_nothing_works(self) -> None:
+        subscriptions = self._subscriptions.values()
+        if not any(sub.has_snapshot or sub.snapshot_due is not None for sub in subscriptions):
+            raise ConnectionLost("no symbol has a snapshot")
 
     async def _handle_timers(self, ws: ClientConnection) -> None:
         now = time.monotonic()
@@ -344,23 +377,26 @@ class Recorder:
         subscriptions = list(self._subscriptions.items())
         missing = [s for s, sub in subscriptions if sub.ack_due is not None and now >= sub.ack_due]
         if missing:
-            raise SubscriptionProblem(
-                f"no acknowledgement for {', '.join(missing)} within {self.timing.ack_timeout:g} s"
+            waited = f"within {self.timing.ack_timeout:g} s"
+            self._subscription_failed(
+                missing, f"no acknowledgement for {', '.join(missing)} {waited}", now
             )
         for symbol, sub in subscriptions:
             if sub.snapshot_due is not None and now >= sub.snapshot_due:
-                sub.snapshot_due = None
                 # Seen live: a symbol that does not exist is acknowledged like a real one.
-                log.warning(
-                    "no snapshot for %s within %g s; asking again. Delta accepts names that do"
-                    " not exist, so check it",
-                    symbol,
-                    self.timing.snapshot_timeout,
+                problem = (
+                    f"no snapshot for {symbol} within {self.timing.snapshot_timeout:g} s"
+                    " (Delta accepts names that do not exist, so check it)"
                 )
-                # Asking again did not help either. Reconnect, unless that would interrupt a
-                # symbol that works.
-                if sub.is_retry and not any(s.has_snapshot for _, s in subscriptions):
-                    raise ConnectionLost("no symbol has a snapshot")
+                self._retry_symbol(symbol, problem, now)
+                self._reconnect_if_nothing_works()
+            quiet_at = sub.quiet_at()
+            if quiet_at is not None and now >= quiet_at:
+                log.warning(
+                    "no update for %s for %g s; asking for a new snapshot", symbol, sub.quiet_limit
+                )
+                # It may simply be quiet, so wait longer the next time.
+                sub.quiet_limit = min(2 * sub.quiet_limit, self.timing.longest_quiet)
                 sub.resubscribe_at = now
             if sub.resubscribe_at is not None and now >= sub.resubscribe_at:
                 await self._subscribe(ws, [symbol], again=True)
@@ -401,26 +437,40 @@ class Recorder:
                     if symbol in self._subscriptions:
                         self._subscriptions[symbol].ack_due = None
         if rejected:
-            raise SubscriptionProblem("rejected by the server: " + "; ".join(rejected))
+            # A rejection does not name its symbols: they are the ones still waiting for an answer.
+            waiting = [s for s, sub in self._subscriptions.items() if sub.ack_due is not None]
+            reason = "rejected by the server: " + "; ".join(rejected)
+            self._subscription_failed(waiting, reason, time.monotonic())
         # A symbol missing from the reply keeps its ack_due timer, which then reports it.
         if all(sub.ack_due is None for sub in self._subscriptions.values()):
             self._subscribed_once = True
+
+    def _subscription_failed(self, symbols: list[str], reason: str, now: float) -> None:
+        if not self._subscribed_once:  # a mistake at startup should be fixed now
+            raise SubscriptionProblem(reason)
+        # Later it is probably a problem at the exchange. Stopping would end a long recording.
+        if not symbols:
+            log.error("SUBSCRIPTION FAILED: %s", reason)
+        for symbol in symbols:
+            self._retry_symbol(symbol, f"SUBSCRIPTION FAILED for {symbol}: {reason}", now)
+        self._reconnect_if_nothing_works()
 
     def _on_book(self, message: dict) -> None:
         now = time.monotonic()
         if message["action"] == "error":
             symbol = message["symbol"]
-            delay = self.timing.resubscribe_delay
-            log.error("server error for %s: %s", symbol, message.get("msg"))
-            if self._subscriptions[symbol].resubscribe_at is None:
-                self._subscriptions[symbol].resubscribe_at = now + delay
+            self._retry_symbol(symbol, f"server error for {symbol}: {message.get('msg')}", now)
             return
         symbol, seq = message["sy"], message["seq"]
         sub = self._subscriptions[symbol]
         if message["action"] == "snapshot":
             sub.has_snapshot = True
-            sub.snapshot_due = None
-        elif sub.last_seq is not None and seq != sub.last_seq + 1:
+            sub.snapshot_due = sub.resubscribe_at = None
+            sub.failures = 0
+        else:
+            self._note_update(sub, now)
+        sub.last_book = now
+        if message["action"] != "snapshot" and sub.last_seq not in (None, seq - 1):
             self.gaps += 1
             self._write(b"%b %b %d %d" % (GAP, symbol.encode(), sub.last_seq + 1, seq))
             log.warning("seq gap on %s: expected %d, got %d", symbol, sub.last_seq + 1, seq)
@@ -429,6 +479,18 @@ class Recorder:
             if sub.has_snapshot and sub.resubscribe_at is None:
                 sub.resubscribe_at = max(now, sub.subscribed_at + self.timing.resubscribe_delay)
         sub.last_seq = seq
+
+    def _note_update(self, sub: Subscription, now: float) -> None:
+        """Shortens the quiet limit again once a symbol has been busy for as long as the limit.
+
+        Not at the first update: a symbol with an update every 90 seconds would then give a
+        warning every 90 seconds.
+        """
+        if now - sub.last_update >= self.timing.quiet_after:
+            sub.busy_since = now
+        sub.last_update = now
+        if now - sub.busy_since >= sub.quiet_limit:
+            sub.quiet_limit = self.timing.quiet_after
 
 
 def symbol_name(text: str) -> str:
