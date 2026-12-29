@@ -56,6 +56,13 @@ class Client:
         for message in messages:
             await self._ws.send(message)
 
+    def send_and_close_at_once(self, *messages: str) -> None:
+        """One write, so the client reads the messages and the close at the same moment."""
+        for message in messages:
+            self._ws.protocol.send_text(message.encode())
+        self._ws.protocol.send_close(1001)
+        self._ws.transport.write(b"".join(self._ws.protocol.data_to_send()))
+
     async def request(self) -> tuple[str, list[str]]:
         """The next request, as (type, symbols)."""
         message = json.loads(await self._ws.recv())

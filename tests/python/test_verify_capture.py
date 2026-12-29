@@ -74,6 +74,44 @@ class VerifyCaptureTest(unittest.TestCase):
         self.assertEqual(report.disconnected_ns, 20 * SECOND)
         self.assertEqual(report.silence.longest, 1 * SECOND, "time disconnected is not silence")
 
+    def test_a_repeated_seq_is_a_gap(self):
+        found = self.problems((1, snapshot("BTCUSD", 7)), (2, update("BTCUSD", 7)))
+        self.assertEqual(found, ["x.tsv:2: seq gap on BTCUSD: expected 8, got 7"])
+
+    def test_silence_until_the_end_of_a_connection_counts(self):
+        lines = [
+            (1, "#CONNECT"),
+            (2, snapshot("BTCUSD", 7)),
+            (5, HEARTBEAT),
+            (9, HEARTBEAT),
+            (15, "#DISCONNECT"),  # 6 s after the last message, 13 s after the last BTCUSD message
+            (35, "#CONNECT"),
+            (36, snapshot("BTCUSD", 7)),
+            (38, update("BTCUSD", 8)),
+        ]
+        report = self.examine(self.write("x.tsv", *lines))
+        self.assertEqual((report.silence.longest, report.silence.where), (6 * SECOND, "x.tsv:5"))
+        self.assertEqual(report.symbols["BTCUSD"].silence.longest, 13 * SECOND)
+        # The capture can also end without #DISCONNECT, while one symbol has long been silent.
+        lines += [(60, HEARTBEAT)]
+        report = self.examine(self.write("x.tsv", *lines))
+        self.assertEqual(report.symbols["BTCUSD"].silence.longest, 22 * SECOND)
+
+    def test_disconnected_time_is_added_up_also_after_a_kill(self):
+        report = self.examine(
+            self.write(
+                "x.tsv",
+                (1, "#CONNECT"),
+                (6, "#DISCONNECT"),
+                (25, "#CONNECT"),  # 19 s
+                (27, HEARTBEAT),  # and killed here
+                (30, "#CONNECT"),  # 3 s
+                (31, "#DISCONNECT"),
+                (41, "#CONNECT"),  # 10 s
+            )
+        )
+        self.assertEqual(report.disconnected_ns, 32 * SECOND)
+
     def test_a_wrong_snapshot_checksum_is_a_problem(self):
         broken = json.loads(snapshot("BTCUSD", 7))
         broken["a"][0][1] = "8"
@@ -116,6 +154,19 @@ class VerifyCaptureTest(unittest.TestCase):
         (problem,) = self.examine(path).problems
         self.assertIn("damaged gzip file", problem)
 
+    def test_a_gzip_file_damaged_in_the_middle_is_a_problem(self):
+        path = self.write("x.tsv.gz", *[(n, HEARTBEAT) for n in range(500)])
+        damaged = bytearray(path.read_bytes())
+        damaged[10] = 0xFF
+        path.write_bytes(damaged)
+        self.assertIn("damaged gzip file", self.examine(path).problems[0])
+
+    def test_a_complete_message_without_its_line_break_is_a_problem(self):
+        path = self.write("x.tsv", (1, HEARTBEAT))
+        path.write_bytes(path.read_bytes().removesuffix(b"\n"))
+        (problem,) = self.examine(path).problems
+        self.assertIn("broken line", problem)
+
     def test_rejections_server_errors_and_kills_are_problems(self):
         found = self.problems(
             (1, "#CONNECT"), (2, rejection("made-up")), (3, server_error("BTCUSD")), (9, "#CONNECT")
@@ -135,6 +186,18 @@ class VerifyCaptureTest(unittest.TestCase):
                 result = subprocess.run(command, capture_output=True, text=True, check=False)
                 self.assertEqual(result.returncode, code, result.stderr)
                 self.assertIn(text, result.stdout)
+
+
+    def test_the_command_prints_gaps_and_price_formats_even_after_many_problems(self):
+        lines = [(1, snapshot("BTCUSD", 7, bids=[("100.0", "1"), ("99", "1")]))]
+        lines += [(n, update("BTCUSD", 10 * n)) for n in range(2, 102)]
+        command = [sys.executable, SCRIPTS / "verify_capture.py", self.write("x.tsv", *lines)]
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("snapshot: 1, update: 100", result.stdout)
+        self.assertIn("seq gaps        100\n", result.stdout)
+        self.assertIn("PROBLEM BTCUSD: 1 prices with fewer decimals than usual", result.stdout)
+        self.assertIn("... and 51 more problems", result.stdout)
 
 
 class ChecksumTest(unittest.TestCase):

@@ -27,7 +27,7 @@ def decimals(text: str) -> int:
 
 @dataclass
 class Silence:
-    """The longest time between two messages. Time spent disconnected does not count."""
+    """The longest time without a message. Time spent disconnected does not count."""
 
     longest: int = 0
     where: str = "-"
@@ -38,11 +38,17 @@ class Silence:
             self.longest, self.where = ns - self.last, where
         self.last = ns
 
+    def end(self, ns: int, where: str) -> None:
+        """The connection or the capture ended: the silence since the last message counts too."""
+        self.message(ns, where)
+        self.last = None
+
 
 @dataclass
 class Symbol:
     messages: Counter = field(default_factory=Counter)  # by action
     last_seq: int | None = None
+    gaps: int = 0
     silence: Silence = field(default_factory=Silence)
     price_decimals: Counter = field(default_factory=Counter)
     price_examples: dict = field(default_factory=dict)  # decimals -> where it was first seen
@@ -70,29 +76,33 @@ class Report:
 def examine(paths: list[Path]) -> Report:
     report = Report()
     connected = False
-    disconnected_since = None
+    previous_ns = None
+
+    def end_connection(ns: int, where: str) -> None:
+        report.silence.end(ns, where)
+        for symbol in report.symbols.values():
+            symbol.silence.end(ns, where)
+            symbol.last_seq = None  # the next connection starts from nothing
+
     for where, ns, payload in read_entries(paths):
         if ns is None:
             report.problems.append(f"{where}: broken line: {payload[:120]!r}")
             continue
         report.first_ns = ns if report.first_ns is None else report.first_ns
-        report.last_ns = ns
+        previous_ns, report.last_ns = report.last_ns, ns
+        last_where = where
         if payload == CONNECT:
             if connected:
                 report.problems.append(f"{where}: the recorder was killed before this line")
+                end_connection(previous_ns, where)
             report.connects += 1
             connected = True
-            if disconnected_since is not None:
-                report.disconnected_ns += ns - disconnected_since
-            # A new connection starts from nothing: no previous seq, no silence to measure.
-            report.silence.last = None
-            for symbol in report.symbols.values():
-                symbol.last_seq = None
-                symbol.silence.last = None
+            # The entry before this one is the last sign of the previous connection.
+            report.disconnected_ns += 0 if previous_ns is None else ns - previous_ns
         elif payload == DISCONNECT:
             report.disconnects += 1
             connected = False
-            disconnected_since = ns
+            end_connection(ns, where)
         elif payload.startswith(GAP + b" "):
             pass  # the recorder's own note; we look for gaps ourselves
         elif payload.startswith(b"#"):
@@ -103,6 +113,8 @@ def examine(paths: list[Path]) -> Report:
                 examine_message(report, where, ns, json.loads(payload))
             except (ValueError, LookupError, TypeError, AttributeError) as error:
                 report.problems.append(f"{where}: cannot interpret ({error!r}): {payload[:120]!r}")
+    if report.last_ns is not None:
+        end_connection(report.last_ns, last_where)
     return report
 
 
@@ -124,6 +136,7 @@ def examine_message(report: Report, where: str, ns: int, message: dict) -> None:
 
     seq = message["seq"]
     if action != "snapshot" and symbol.last_seq is not None and seq != symbol.last_seq + 1:
+        symbol.gaps += 1
         report.problems.append(
             f"{where}: seq gap on {message['sy']}: expected {symbol.last_seq + 1}, got {seq}"
         )
@@ -148,6 +161,7 @@ def add_price_format_problems(report: Report) -> None:
     """The C++ code stores a price as an integer and rebuilds its text with a fixed number of
     decimals. A price sent with fewer (or more) would come back as different text, and the
     checksum is computed from the text."""
+    found = []
     for name, symbol in sorted(report.symbols.items()):
         if not symbol.price_decimals:
             continue
@@ -155,10 +169,12 @@ def add_price_format_problems(report: Report) -> None:
         for count, times in sorted(symbol.price_decimals.items()):
             if count != usual:
                 kind = "fewer" if count < usual else "more"
-                report.problems.append(
+                found.append(
                     f"{name}: {times} prices with {kind} decimals than usual ({count}, not {usual}),"
                     f" for example {symbol.price_examples[count]}"
                 )
+    # At the front, because only the beginning of a long list is shown.
+    report.problems[:0] = found
 
 
 def show(report: Report) -> None:
@@ -175,6 +191,7 @@ def show(report: Report) -> None:
     for name, symbol in sorted(report.symbols.items()):
         print(f"\n{name}")
         print("  messages        " + ", ".join(f"{k}: {v}" for k, v in symbol.messages.items()))
+        print(f"  seq gaps        {symbol.gaps}")
         print(f"  longest silence {seconds(symbol.silence.longest)} before {symbol.silence.where}")
         print(f"  snapshots with a correct checksum: {symbol.good_checksums} of {symbol.messages['snapshot']}")
         prices = symbol.price_decimals.total()

@@ -12,6 +12,7 @@ or a bug in this file cannot lose data.
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -111,9 +112,12 @@ class CaptureWriter:
         # A separate process, so receiving never waits for compression. In its own session, so
         # Ctrl+C does not reach it. --synchronous: gzip deletes the original at the end, so its
         # output must really be on the disk by then.
-        process = subprocess.Popen(
-            ["gzip", "--synchronous", str(path)], stdin=subprocess.DEVNULL, start_new_session=True
-        )
+        command = ["gzip", "--synchronous", str(path)]
+        try:
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, start_new_session=True)
+        except OSError as error:  # the data is safe, so this is no reason to stop recording
+            log.error("cannot start gzip for %s (%r); the file stays there", path, error)
+            return
         self._compressing.append((path, process))
 
     def wait_for_compression(self) -> None:
@@ -263,7 +267,7 @@ class Recorder:
             status = error.response.status_code
             retry_after = self.timing.too_many_requests if status == 429 else None
             raise ConnectionLost(f"server answered HTTP {status}", retry_after) from error
-        except (OSError, WebSocketException) as error:
+        except (OSError, WebSocketException, ValueError) as error:  # ValueError: a bad redirect
             raise ConnectionLost(f"cannot connect: {error!r}") from error
         # Below, only ConnectionClosed means "network". An OSError would come from writing the
         # file, for example a full disk. It must stop the recorder, not look like a lost connection.
@@ -272,6 +276,10 @@ class Recorder:
         try:
             await self._receive(ws)
         except ConnectionClosed as closed:
+            # If it was a send that failed, messages that came before the close are still waiting.
+            with contextlib.suppress(ConnectionClosed):
+                while True:
+                    self._on_message(await ws.recv(decode=False))
             raise ConnectionLost(f"connection closed: {closed}") from closed
         finally:
             self._write(DISCONNECT)
@@ -323,11 +331,18 @@ class Recorder:
         for symbol, sub in subscriptions:
             if sub.snapshot_due is not None and now >= sub.snapshot_due:
                 sub.snapshot_due = None
-                waited = f"no snapshot for {symbol} within {self.timing.snapshot_timeout:g} s"
-                if sub.is_retry:
-                    raise ConnectionLost(f"{waited} after resubscribing")
                 # Seen live: a symbol that does not exist is acknowledged like a real one.
-                log.warning("%s. Delta accepts names that do not exist, so check it", waited)
+                log.warning(
+                    "no snapshot for %s within %g s; asking again. Delta accepts names that do"
+                    " not exist, so check it",
+                    symbol,
+                    self.timing.snapshot_timeout,
+                )
+                # Asking again did not help either. Reconnect, unless that would interrupt a
+                # symbol that works.
+                if sub.is_retry and not any(s.has_snapshot for _, s in subscriptions):
+                    raise ConnectionLost("no symbol has a snapshot")
+                sub.resubscribe_at = now
             if sub.resubscribe_at is not None and now >= sub.resubscribe_at:
                 await self._subscribe(ws, [symbol], again=True)
 
@@ -352,7 +367,7 @@ class Recorder:
                 self._on_book(message)
             elif kind != "unsubscribed":
                 log.warning("recorded a message of unknown type: %r", raw[:200])
-        except (ValueError, LookupError, TypeError, AttributeError) as error:
+        except (ValueError, LookupError, TypeError, AttributeError, RecursionError) as error:
             log.warning("recorded a message that I cannot interpret (%r): %r", error, raw[:200])
 
     def _on_ack(self, message: dict) -> None:
@@ -421,7 +436,13 @@ def main() -> int:
         for signum in (signal.SIGINT, signal.SIGTERM):
             asyncio.get_running_loop().add_signal_handler(signum, recorder.stop)
         log.info("recording %s to %s", " ".join(recorder.symbols), args.out)
-        await recorder.run()
+        try:
+            await recorder.run()
+        finally:
+            # A second Ctrl+C must not kill Python in its last moments and spoil the exit code.
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                asyncio.get_running_loop().remove_signal_handler(signum)
+                signal.signal(signum, signal.SIG_IGN)
 
     try:
         asyncio.run(record())

@@ -4,12 +4,14 @@ import asyncio
 import contextlib
 import dataclasses
 import gzip
+import os
 import signal
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from fake_exchange import (
     HEARTBEAT,
@@ -22,6 +24,7 @@ from fake_exchange import (
     update,
 )
 
+import record
 from capture import CONNECT, DISCONNECT, read_entries
 from record import HOUR_NS, CaptureWriter, Recorder, SubscriptionProblem, Timing
 
@@ -43,6 +46,11 @@ FAST = Timing(
 async def healthy(client) -> None:
     await client.accept()
     await client.stay_alive()
+
+
+async def closes(client) -> None:
+    """Accepts, sends the snapshots, and closes the connection."""
+    await client.accept()
 
 
 class RecorderTest(unittest.IsolatedAsyncioTestCase):
@@ -133,27 +141,69 @@ class RecorderTest(unittest.IsolatedAsyncioTestCase):
                 async with self.recording(exchange) as (recorder, until):
                     await until(lambda: recorder.messages > 2)
 
-                    def full(ns, payload):
+                    def fails_once(ns, payload):
+                        recorder.writer.write = working
                         raise OSError(28, "No space left on device")
 
-                    recorder.writer.write = full
+                    working, recorder.writer.write = recorder.writer.write, fails_once
                     await until(lambda: False)
         self.assertIsNotNone(caught.exception.subgroup(OSError))
         self.assertEqual(len(exchange.attempts), 1)
 
-    async def test_statistics_are_printed(self):
-        async with FakeExchange(healthy) as exchange:
+    async def test_statistics_are_printed_and_correct(self):
+        async def script(client):
+            await client.accept(seq=10)
+            await client.send(update("BTCUSD", 15))
+            await client.accept(seq=15)
+            await client.stay_alive()
+
+        async with FakeExchange(script) as exchange:
             with self.assertLogs("record", "INFO") as logs:
                 async with self.recording(exchange) as (_, until):
-                    await until(lambda: len(logs.output) >= 3)
-        self.assertRegex(logs.output[-3], r"messages=\d+ bytes=\d+ reconnects=0 gaps=0$")
+                    await until(lambda: len([line for line in logs.output if "INFO" in line]) >= 3)
+        messages = [p for p in self.payloads() if not p.startswith(b"#")]
+        total = sum(len(p) for p in messages)
+        self.assertRegex(logs.output[1], r"messages=\d+ bytes=\d+ reconnects=0 gaps=1")
+        self.assertTrue(
+            logs.output[-1].endswith(
+                f"final: messages={len(messages)} bytes={total} reconnects=0 gaps=1"
+            ),
+            logs.output[-1],
+        )
+
+    async def test_a_message_larger_than_the_library_default_is_accepted(self):
+        async def script(client):
+            symbols = await client.expect_subscribe()
+            many = [("100.5", "7")] * 200_000  # about 3 MB; the library's limit is 1 MiB
+            await client.send(ack(*symbols), snapshot("BTCUSD", 1, asks=many))
+            await client.stay_alive()
+
+        async with FakeExchange(script) as exchange:
+            async with self.recording(exchange) as (recorder, until):
+                await until(lambda: recorder.bytes > 2_000_000)
+                self.assertEqual(recorder.connections, 1)
+
+    async def test_nothing_is_lost_when_the_server_closes_during_a_resubscribe(self):
+        # The gap makes the recorder send something while the server has already closed. The
+        # messages that arrived before the close must still be written.
+        expected = [update("BTCUSD", seq) for seq in range(20, 320)]
+
+        async def script(client):
+            await client.accept(seq=10)
+            await asyncio.sleep(1.5 * FAST.resubscribe_delay)  # so the repair starts immediately
+            client.send_and_close_at_once(*expected)
+            await asyncio.sleep(1)
+
+        async with FakeExchange(script, healthy) as exchange:
+            with self.assertLogs("record", "WARNING"):
+                async with self.recording(exchange) as (recorder, until):
+                    await until(lambda: recorder.connections == 2)
+        saved = [p for p in self.payloads() if b'"update"' in p]
+        self.assertEqual(saved, [text.encode() for text in expected])
 
     # --- staying connected
 
     async def test_reconnects_when_the_connection_closes(self):
-        async def closes(client):
-            await client.accept()
-
         async with FakeExchange(closes, healthy) as exchange:
             with self.assertLogs("record", "WARNING") as logs:
                 async with self.recording(exchange) as (recorder, until):
@@ -199,6 +249,22 @@ class RecorderTest(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(waited, FAST.too_many_requests)
         self.assertEqual(Timing().too_many_requests, 600)
 
+    async def test_can_be_stopped_during_the_long_wait(self):
+        timing = dataclasses.replace(FAST, too_many_requests=60)
+        async with FakeExchange(429) as exchange:
+            with self.assertLogs("record", "WARNING") as logs:
+                started = time.monotonic()
+                async with self.recording(exchange, timing=timing) as (_, until):
+                    await until(lambda: logs.output)
+        self.assertLess(time.monotonic() - started, 3)
+
+    async def test_keeps_trying_when_the_network_is_down(self):
+        exchange = mock.Mock(url="ws://127.0.0.1:1")  # nothing listens there
+        with self.assertLogs("record", "WARNING") as logs:
+            async with self.recording(exchange) as (_, until):
+                await until(lambda: len(logs.output) >= 3)
+        self.assertIn("cannot connect", logs.output[0])
+
     async def test_other_http_errors_use_the_normal_backoff(self):
         async with FakeExchange(503, 503, healthy) as exchange:
             with self.assertLogs("record", "WARNING"):
@@ -207,15 +273,22 @@ class RecorderTest(unittest.IsolatedAsyncioTestCase):
         self.assertLess(exchange.attempts[2] - exchange.attempts[0], FAST.too_many_requests)
 
     async def test_connection_attempts_are_spaced_out(self):
-        async def closes(client):
+        async def closes_at_once(client):
             pass
 
+        starts = []  # measured here and not in the server, which may see an attempt a bit later
+
+        def connect(*args, **kwargs):
+            starts.append(time.monotonic())
+            return real_connect(*args, **kwargs)
+
+        real_connect = record.connect
         timing = dataclasses.replace(FAST, connect_spacing=0.1, first_retry=0.001, longest_retry=0.001)
-        async with FakeExchange(closes) as exchange:
-            with self.assertLogs("record", "WARNING"):
+        async with FakeExchange(closes_at_once) as exchange:
+            with self.assertLogs("record", "WARNING"), mock.patch.object(record, "connect", connect):
                 async with self.recording(exchange, timing=timing) as (_, until):
-                    await until(lambda: len(exchange.attempts) == 6)
-        gaps = [b - a for a, b in zip(exchange.attempts, exchange.attempts[1:])]
+                    await until(lambda: len(starts) == 6)
+        gaps = [b - a for a, b in zip(starts, starts[1:])]
         self.assertGreater(min(gaps), 0.095)
         # The real setting must stay below Delta's limit of 150 connections per 5 minutes.
         self.assertLess(300 / Timing().connect_spacing, 150)
@@ -227,6 +300,25 @@ class RecorderTest(unittest.IsolatedAsyncioTestCase):
             self.assertLessEqual(max(delays), longest)
             self.assertGreaterEqual(min(delays), longest / 2)
             self.assertGreater(len(set(delays)), 100, "no jitter")
+
+    async def test_backoff_counts_failures_and_restarts_after_a_healthy_connection(self):
+        async def lasts(client):
+            await client.accept()
+            await asyncio.sleep(0.4)
+
+        timing = dataclasses.replace(FAST, healthy_after=0.3)
+        with mock.patch.object(Recorder, "_backoff", return_value=0.01) as backoff:
+            async with FakeExchange(503, 503, lasts, 503) as exchange:
+                with self.assertLogs("record", "WARNING"):
+                    async with self.recording(exchange, timing=timing) as (_, until):
+                        await until(lambda: backoff.call_count >= 5)
+        self.assertEqual([call.args[0] for call in backoff.call_args_list[:5]], [1, 2, 1, 2, 3])
+
+    def test_the_real_waiting_times(self):
+        t = Timing()
+        self.assertEqual((t.heartbeat_timeout, t.snapshot_timeout, t.stats_every), (35, 30, 60))
+        self.assertEqual((t.ack_timeout, t.resubscribe_delay), (10, 5))
+        self.assertLessEqual(t.sync_every, 5)
 
     # --- gaps and server errors
 
@@ -255,6 +347,34 @@ class RecorderTest(unittest.IsolatedAsyncioTestCase):
             exchange.requests[1:],
             [("subscribe", ["BTCUSD"]), ("unsubscribe", ["BTCUSD"]), ("subscribe", ["BTCUSD"])],
         )
+
+    async def test_one_lost_message_is_a_gap(self):
+        async def script(client):
+            await client.accept(seq=10)
+            await client.send(update("BTCUSD", 12))
+            await client.request()  # the unsubscribe; the real server answers it like this:
+            await client.send(ack("BTCUSD").replace("subscriptions", "unsubscribed"))
+            await client.accept(seq=12)
+            await client.stay_alive()
+
+        async with FakeExchange(script) as exchange:
+            with self.assertLogs("record", "WARNING") as logs:
+                async with self.recording(exchange) as (recorder, until):
+                    await until(lambda: snapshot("BTCUSD", 12).encode() in self.written(recorder))
+        self.assertEqual(recorder.gaps, 1)
+        self.assertEqual(len(logs.output), 1, "the reply to our unsubscribe is nothing unusual")
+
+    async def test_an_update_before_the_first_snapshot_is_not_a_gap(self):
+        async def script(client):
+            symbols = await client.expect_subscribe()
+            await client.send(ack(*symbols), update("BTCUSD", 50), snapshot("BTCUSD", 50))
+            await client.stay_alive()
+
+        async with FakeExchange(closes, script) as exchange:
+            with self.assertLogs("record", "WARNING"):
+                async with self.recording(exchange) as (recorder, until):
+                    await until(lambda: snapshot("BTCUSD", 50).encode() in self.written(recorder))
+        self.assertEqual(recorder.gaps, 0)
 
     def written(self, recorder) -> list[bytes]:
         """What is in the open file so far."""
@@ -287,11 +407,19 @@ class RecorderTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_many_gaps_do_not_cause_a_flood_of_requests(self):
         async def script(client):
+            async def read_requests():
+                while True:
+                    await client.request()
+
             await client.accept(seq=10)
-            for seq in range(20, 2000, 10):  # every update has a gap before it
-                await client.send(update("BTCUSD", seq))
-            await client.accept(seq=5000)
-            await client.stay_alive()
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(read_requests())
+                # Every update has a gap before it. They go on long after the resubscribe.
+                for seq in range(20, 2000, 10):
+                    await client.send(update("BTCUSD", seq))
+                    await asyncio.sleep(0.001)
+                await client.send(ack("BTCUSD"), snapshot("BTCUSD", 5000))
+                await client.stay_alive()
 
         async with FakeExchange(script) as exchange:
             with self.assertLogs("record", "WARNING"):
@@ -299,6 +427,44 @@ class RecorderTest(unittest.IsolatedAsyncioTestCase):
                     await until(lambda: snapshot("BTCUSD", 5000).encode() in self.written(recorder))
         self.assertEqual(recorder.gaps, 198)
         self.assertEqual([kind for kind, _ in exchange.requests].count("unsubscribe"), 1)
+
+    async def test_repairs_of_one_symbol_are_spaced_out(self):
+        times = []
+
+        async def script(client):
+            for _ in range(4):
+                await client.accept(seq=10)
+                times.append(time.monotonic())
+                await client.send(update("BTCUSD", 15))
+            await client.stay_alive()
+
+        async with FakeExchange(script) as exchange:
+            with self.assertLogs("record", "WARNING"):
+                async with self.recording(exchange) as (_, until):
+                    await until(lambda: len(times) == 4)
+        self.assertGreater(times[3] - times[0], 2.8 * FAST.resubscribe_delay)
+
+    async def test_a_broken_symbol_does_not_disconnect_the_others(self):
+        async def script(client):
+            await client.expect_subscribe()
+            await client.send(ack("BTCUSD", "ETHUSD"), snapshot("BTCUSD", 1), server_error("ETHUSD"))
+
+            async def ignore_requests():
+                while True:
+                    kind, symbols = await client.request()
+                    if kind == "subscribe":
+                        await client.send(ack(*symbols))
+
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(ignore_requests())
+                tasks.create_task(client.stay_alive())
+
+        async with FakeExchange(script) as exchange:
+            with self.assertLogs("record", "WARNING"):
+                async with self.recording(exchange, ["BTCUSD", "ETHUSD"]) as (recorder, until):
+                    await until(lambda: exchange.requests.count(("subscribe", ["ETHUSD"])) == 3)
+                    self.assertEqual(recorder.connections, 1)
+        self.assertNotIn(("unsubscribe", ["BTCUSD"]), exchange.requests)
 
     async def test_no_snapshot_after_a_resubscribe_means_reconnect(self):
         async def ignores_resubscribe(client):
@@ -312,7 +478,8 @@ class RecorderTest(unittest.IsolatedAsyncioTestCase):
             with self.assertLogs("record", "WARNING") as logs:
                 async with self.recording(exchange) as (recorder, until):
                     await until(lambda: recorder.connections == 2)
-        self.assertIn("no snapshot for BTCUSD within 0.4 s after resubscribing", logs.output[1])
+        self.assertIn("no snapshot for BTCUSD within 0.4 s", logs.output[1])
+        self.assertIn("no symbol has a snapshot; reconnecting", logs.output[2])
 
     async def test_a_server_error_resubscribes_only_that_symbol_after_a_delay(self):
         times = {}
@@ -388,9 +555,6 @@ class RecorderTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(recorder.connections, 1)
 
     async def test_rejection_after_a_reconnect_is_logged_and_retried(self):
-        async def closes(client):
-            await client.accept()
-
         async def rejects(client):
             await client.expect_subscribe()
             await client.send(rejection("down for maintenance"))
@@ -416,6 +580,7 @@ class RecorderTest(unittest.IsolatedAsyncioTestCase):
                     await until(lambda: logs.output)
                     self.assertIn("NO SNAPSHOT YET: TYPO", recorder.stats())
                     await asyncio.sleep(0.2)
+                    self.assertNotIn("BTCUSD", recorder.stats())
         self.assertEqual(len(logs.output), 1)
         self.assertIn("no snapshot for TYPO within 0.4 s", logs.output[0])
         self.assertEqual(recorder.connections, 1)
@@ -462,7 +627,30 @@ class WriterTest(unittest.TestCase):
                 writer.sync()
                 writer._file.close()
         paths = sorted(self.directory.iterdir())
+        self.assertEqual(len(paths), 3)
         self.assertEqual([entry.payload for entry in read_entries(paths)], [b"one", b"two", b"three"])
+
+    def test_file_names_use_utc_in_any_time_zone(self):
+        self.addCleanup(time.tzset)  # runs after the patch below has restored TZ
+        with mock.patch.dict("os.environ", TZ="Asia/Kolkata"):
+            time.tzset()
+            writer = CaptureWriter(self.directory)
+            writer.write(500_000 * HOUR_NS, b"x")
+        writer._file.close()
+        (path,) = self.directory.iterdir()
+        self.assertEqual(path.name, "ob_updates_20270115T080000.000000Z.tsv")
+
+    def test_recording_goes_on_if_gzip_cannot_be_started(self):
+        writer = CaptureWriter(self.directory)
+        writer.write(500_000 * HOUR_NS, b"first hour")
+        with mock.patch.object(record.subprocess, "Popen", side_effect=OSError("no gzip")):
+            with self.assertLogs("record", "ERROR") as logs:
+                writer.write(500_001 * HOUR_NS, b"second hour")
+        self.assertIn("cannot start gzip", logs.output[0])
+        writer.sync()
+        paths = sorted(self.directory.iterdir())
+        self.assertEqual([entry.payload for entry in read_entries(paths)], [b"first hour", b"second hour"])
+        writer._file.close()
 
     def test_a_failed_compression_is_reported_and_keeps_the_file(self):
         writer = CaptureWriter(self.directory)
@@ -504,6 +692,7 @@ class SignalTest(unittest.IsolatedAsyncioTestCase):
                 process.send_signal(signum)
             _, log = await asyncio.wait_for(process.communicate(), 10)
         self.assertEqual(process.returncode, 0, log.decode())
+        self.assertIn(("subscribe", ["BTCUSD", "ETHUSD"]), exchange.requests)  # the default
         (path,) = self.directory.iterdir()
         self.assertEqual(path.suffix, ".gz")
         payloads = [entry.payload for entry in read_entries([path])]
@@ -514,9 +703,24 @@ class SignalTest(unittest.IsolatedAsyncioTestCase):
     async def test_ctrl_c(self):
         await self.assert_stops_cleanly(signal.SIGINT)
 
-    async def test_impatient_ctrl_c(self):
+    async def test_second_ctrl_c_while_stopping(self):
         # `timeout` also passes Ctrl+C on, so the recorder gets it twice even from one key press.
-        await self.assert_stops_cleanly(signal.SIGINT, signal.SIGINT, signal.SIGINT)
+        with tempfile.TemporaryDirectory() as folder:
+            slow_gzip = Path(folder) / "gzip"
+            slow_gzip.write_text('#!/bin/sh\nsleep 0.6\nexec /usr/bin/gzip "$@"\n')
+            slow_gzip.chmod(0o755)
+            path = f"{folder}:{os.environ['PATH']}"
+            async with FakeExchange(healthy) as exchange:
+                with mock.patch.dict("os.environ", PATH=path):
+                    process = await self.start(exchange)
+                await self.until_receiving(exchange)
+                process.send_signal(signal.SIGINT)
+                await asyncio.sleep(0.3)  # now it waits for the slow compression
+                process.send_signal(signal.SIGINT)
+                await asyncio.wait_for(process.wait(), 10)
+                files = [path.suffix for path in self.directory.iterdir()]
+                await process.communicate()
+        self.assertEqual((process.returncode, files), (0, [".gz"]))
 
     async def test_kill(self):
         await self.assert_stops_cleanly(signal.SIGTERM)
