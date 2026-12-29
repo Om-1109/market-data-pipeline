@@ -3,21 +3,35 @@
 Source: <https://docs.delta.exchange/>, section `ob_updates`. If real data
 disagrees with this file, stop and look at the raw message; the data wins.
 
-## Status
+All example messages below are **made up**: they have the real format, but not real
+data, because Delta's terms of use restrict republishing it.
 
-**Confirmed on the live feed** (by Om, noted 2026-12-28):
+## What the live feed showed
 
-- The connection works from India with no API key.
-- The subscription acknowledgement has the form shown below.
-- BTCUSD ask prices seen so far have one decimal, including `.0`.
-- Sizes are integers.
-- `a` arrives **before** `action`, unlike in Delta's own examples. The parser must
-  not depend on field order.
+From a 20-minute recording of BTCUSD and ETHUSD on 2026-12-28 (12,177 messages, checked
+with `scripts/verify_capture.py`) and a few short test connections:
 
-**Still to confirm:** `seq` (including whether it counts per symbol), `cs`, bids,
-and the update message.
+| Question | Answer |
+|---|---|
+| Is `seq` per symbol? | Yes. Each symbol has its own counter, and each update adds exactly 1. No gap in 11,933 updates. |
+| Do snapshot checksums match? | Yes, in all snapshots seen so far. That is only one per symbol in this recording, because a snapshot is sent only after subscribing. |
+| Are decimals constant per symbol? | Yes. BTCUSD prices always had 1 decimal, ETHUSD prices always 2 (274,424 prices). Zeros at the end are kept: `101.0`, `3400.50`. Sizes are always whole numbers. |
+| What does an update look like? | About 22 changed levels on average, often on one side only: the other side is then `[]`. A size of `"0"` deletes a level. Both sides stay sorted from the best price. |
 
-Everything else below comes from Delta's documentation only.
+Also seen:
+
+- The fields always arrive in alphabetical order (`a`, `action`, `b`, `cs`, `seq`, `sy`,
+  `ts`, `type`), unlike in Delta's examples. The parser must not depend on any order.
+- **Different from Delta's docs:** heartbeats come about every 5 seconds, not 30, and
+  have two extra fields. Our limit of 35 seconds without a heartbeat still works.
+- **A symbol that does not exist is acknowledged like a real one**, but never gets a
+  snapshot. Only the missing snapshot shows a typing mistake.
+- **Subscribing again to a symbol gives no new snapshot.** Unsubscribing and then
+  subscribing does, within about 0.2 seconds. The new snapshot has the `seq` of the
+  last update.
+
+**Still to confirm:** that `cs` of an *update* matches the book after applying it. This
+needs an order book (`scripts/reference_book.py`, planned).
 
 ## Connection
 
@@ -39,65 +53,55 @@ Everything else below comes from Delta's documentation only.
 {"type":"enable_heartbeat"}
 ```
 
+`"type":"unsubscribe"` has the same form as `"type":"subscribe"`.
+
 ## Messages we receive
 
-**Subscription acknowledgement** (confirmed, for a BTCUSD-only subscription):
+**Subscription acknowledgement**:
 
 ```json
-{"channels":[{"name":"ob_updates","symbols":["BTCUSD"]}],"type":"subscriptions"}
+{"channels":[{"name":"ob_updates","symbols":["BTCUSD","ETHUSD"]}],"type":"subscriptions"}
 ```
 
-**Rejected subscription** (from the docs, not seen live). It has the same `type` as
-the acknowledgement, but the failed channel has an `error` text and no `symbols`.
-One reply can mix accepted and rejected channels, so the recorder and the parser
-must check **every** channel for `error`; `type` alone does not mean we are
-subscribed.
-
-Delta's example, copied exactly. The comma after the first `]` makes it invalid
-JSON, so do not use it as a test input unchanged:
-
-```text
-{
-    "type": "subscriptions",
-    "channels": [
-        {
-            "name": "l2_orderbook",
-            "symbols": [
-                "BTCUSD"
-            ],
-        },
-        {
-            "name": "trading_notifications",
-            "error": "subscription forbidden on trading_notifications. Unauthorized user"
-        }
-    ]
-}
-```
-
-**Heartbeat**, about every 30 seconds once enabled. None for 35 seconds means the
-connection is dead: reconnect.
+**Rejected subscription.** It has the same `type` as the acknowledgement, but the
+failed channel has an `error` text and no `symbols`. One reply can mix accepted and
+rejected channels, so the recorder and the parser must check **every** channel for
+`error`; `type` alone does not mean we are subscribed.
 
 ```json
-{"type":"heartbeat"}
+{"channels":[{"name":"ob_updates","symbols":["BTCUSD"]},{"error":"made-up reason","name":"no_such_channel"}],"type":"subscriptions"}
 ```
 
-**Snapshot**, the complete book, sent first after subscribing (example from the docs):
+**Unsubscribed**, the reply to `"type":"unsubscribe"`:
 
 ```json
-{"action":"snapshot","a":[["16919.0","1087"],["16919.5","1193"],["16920.0","510"]],"b":[["16918.0","602"],["16917.5","1792"],["16917.0","2039"]],"ts":1671140718980723,"seq":6199,"sy":"BTCUSD","type":"ob_updates","cs":2178756498}
+{"channels":[{"name":"ob_updates","symbols":["BTCUSD"]}],"type":"unsubscribed"}
+```
+
+**Heartbeat**, once enabled. None for 35 seconds means the connection is dead: reconnect.
+
+```json
+{"ts_origin":1700000000000000,"ts_publish":1700000000000000,"type":"heartbeat"}
+```
+
+**Snapshot**, the complete book, sent first after subscribing:
+
+```json
+{"a":[["101.5","40"],["102.0","15"],["103.0","8"]],"action":"snapshot","b":[["101.0","25"],["100.5","60"],["99.0","5"]],"cs":3253545260,"seq":500,"sy":"BTCUSD","ts":1700000000000000,"type":"ob_updates"}
 ```
 
 **Update**, the difference between the previous published book and this one, so
-changes that cancel out within one 100 ms interval never appear (example from the docs):
+changes that cancel out within one 100 ms interval never appear. This one deletes the
+ask at 101.5 and changes the sizes at 102.0 and 101.0:
 
 ```json
-{"action":"update","a":[["16919.0","0"],["16919.5","710"]],"b":[["16918.5","304"]],"seq":6200,"sy":"BTCUSD","type":"ob_updates","ts":1671140769059031,"cs":3409694612}
+{"a":[["101.5","0"],["102.0","20"]],"action":"update","b":[["101.0","30"]],"cs":3000724639,"seq":501,"sy":"BTCUSD","ts":1700000000100000,"type":"ob_updates"}
 ```
 
 **Error**: resubscribe that symbol after a few seconds.
 
 ```json
-{"action":"error","symbol":"BTCUSD","type":"ob_updates","msg":"Snapshot load failed. Verify if product is live and resubscribe after a few secs."}
+{"action":"error","msg":"made-up reason","symbol":"BTCUSD","type":"ob_updates"}
 ```
 
 ## Fields of snapshots and updates
@@ -124,12 +128,12 @@ size 0 means the level is deleted.
 3. Join the sides as `asks|bids`.
 4. `cs` is the CRC32 of that text as an unsigned 32-bit integer.
 
-The snapshot above gives this text, whose CRC32 is 2178756498, equal to its `cs`:
+The snapshot above gives this text, whose CRC32 is 3253545260, equal to its `cs`:
 
 ```text
-16919.0:1087,16919.5:1193,16920.0:510|16918.0:602,16917.5:1792,16917.0:2039
+101.5:40,102.0:15,103.0:8|101.0:25,100.5:60,99.0:5
 ```
 
-The price text matters: `16919.0` and `16919` give different checksums. The
+The price text matters: `101.0` and `101` give different checksums. The
 checksum of an update describes the book after applying it, so checking one needs
 an order book, which is outside Phase 1.
