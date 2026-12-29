@@ -64,7 +64,7 @@ class VerifyCaptureTest(unittest.TestCase):
             (2, snapshot("BTCUSD", 7)),
             (3, update("BTCUSD", 9)),
             (3, "#GAP BTCUSD 8 9"),
-            (4, snapshot("BTCUSD", 700)),
+            (4, snapshot("BTCUSD", 9)),
             (5, "#DISCONNECT"),
             (25, "#CONNECT"),
             (26, snapshot("BTCUSD", 1)),
@@ -155,6 +155,26 @@ class VerifyCaptureTest(unittest.TestCase):
         report = self.examine(self.write("x.tsv", *lines, (904, snapshot("ETHUSD", 9))))
         self.assertEqual(report.symbols["ETHUSD"].silence.longest, 900 * SECOND)
         self.assertIn("no message about ETHUSD for 900.0 s", " ".join(report.warnings))
+
+    def test_a_late_first_snapshot_is_a_problem(self):
+        # The updates before it cannot be used, although they are not silent.
+        lines = [(1, "#CONNECT"), *[(n, update("BTCUSD", n)) for n in range(2, 41)]]
+        found = self.problems(*lines, (41, snapshot("BTCUSD", 40)), (42, "#DISCONNECT"))
+        self.assertEqual(found, ["x.tsv:41: the first snapshot of BTCUSD came 40.0 s after connecting"])
+
+    def test_updates_lost_before_a_new_snapshot_are_a_gap(self):
+        # The real server starts a snapshot with the seq of the last update.
+        lines = [(1, "#CONNECT"), (2, snapshot("BTCUSD", 7)), (3, update("BTCUSD", 8))]
+        self.assertEqual(self.problems(*lines, (4, snapshot("BTCUSD", 8)), (5, "#DISCONNECT")), [])
+        report = self.examine(self.write("x.tsv", *lines, (4, snapshot("BTCUSD", 50))))
+        self.assertEqual(report.symbols["BTCUSD"].gaps, 1)
+        self.assertEqual(report.problems, ["x.tsv:4: seq gap on BTCUSD: 42 updates lost before this snapshot"])
+
+    def test_data_after_a_disconnect_needs_a_snapshot_too(self):
+        # The file that had the #CONNECT and the snapshot is missing.
+        first = self.write("1", (1, "#CONNECT"), (2, snapshot("BTCUSD", 1)), (3, "#DISCONNECT"))
+        found = self.examine(first, self.write("3", (7200, update("BTCUSD", 90)))).problems
+        self.assertEqual(found, ["3:1: no snapshot of BTCUSD in the connection that starts here"])
 
     def test_a_file_that_starts_in_the_middle_of_a_connection_needs_no_snapshot(self):
         report = self.examine(self.write("x.tsv", (1, update("BTCUSD", 1)), (2, "#DISCONNECT")))

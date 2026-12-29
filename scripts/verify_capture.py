@@ -29,6 +29,8 @@ from capture import (
 
 # A larger step back is not a normal correction of the system clock.
 SMALL_CLOCK_CORRECTION = 60 * 1_000_000_000
+# The recorder gives up waiting for a snapshot after this time. It normally takes under a second.
+LATE_SNAPSHOT = 30 * 1_000_000_000
 LONG_SILENCE = 60 * 1_000_000_000
 
 
@@ -78,6 +80,7 @@ class Symbol:
 @dataclass
 class Connection:
     start: str | None  # where it was opened; None: before the first file
+    opened_ns: int | None = None
     expected: set = field(default_factory=set)  # symbols that should get a snapshot
     snapshots: set = field(default_factory=set)  # symbols that did
 
@@ -155,7 +158,7 @@ def examine(paths: list[Path]) -> Report:
                     # The entry before this one is the last sign of the previous connection.
                     report.disconnected_ns += max(0, ns - previous_ns)
                 report.connects += 1
-                connection = Connection(where)
+                connection = Connection(where, opened_ns=ns)
                 report.silence.last = ns
                 for name, symbol in report.symbols.items():
                     symbol.silence.last = ns
@@ -166,7 +169,7 @@ def examine(paths: list[Path]) -> Report:
                 connection = None
             else:
                 if connection is None:  # it began before the first file
-                    connection = Connection(start=None)
+                    connection = Connection(start=None if previous_ns is None else where)
                 if payload.startswith(GAP + b" "):
                     pass  # the recorder's own note; we look for gaps ourselves
                 elif payload.startswith(b"#") and not payload.startswith(ESCAPED + b" "):
@@ -228,9 +231,22 @@ def examine_message(
     symbol = report.symbols[message["sy"]]
     symbol.messages[action] += 1
     symbol.silence.message(ns, where)
+    if action == "snapshot" and message["sy"] not in connection.snapshots:
+        waited = 0 if connection.opened_ns is None else ns - connection.opened_ns
+        if waited > LATE_SNAPSHOT:
+            report.problems.append(
+                f"{where}: the first snapshot of {message['sy']} came {seconds(waited)} after connecting"
+            )
     (connection.snapshots if action == "snapshot" else connection.expected).add(message["sy"])
 
     seq = message["seq"]
+    if action == "snapshot" and symbol.last_seq is not None and seq > symbol.last_seq:
+        # A snapshot repeats the seq of the last update, so a higher one means lost updates.
+        symbol.gaps += 1
+        lost = seq - symbol.last_seq
+        report.problems.append(
+            f"{where}: seq gap on {message['sy']}: {lost} updates lost before this snapshot"
+        )
     if action != "snapshot" and symbol.last_seq is not None and seq != symbol.last_seq + 1:
         symbol.gaps += 1
         report.problems.append(
