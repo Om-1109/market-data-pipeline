@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""Records Delta Exchange India's public order book feed, one message per line.
+
+    .venv/bin/python scripts/record.py [SYMBOL ...]        default: BTCUSD ETHUSD
+
+Files go to data/raw/, one per UTC hour, and are compressed once closed. Stop with Ctrl+C or
+`kill`. scripts/capture.py describes the line format.
+
+Each message is written exactly as received BEFORE it is interpreted, so a surprise in the feed
+or a bug in this file cannot lose data.
+"""
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import random
+import re
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from websockets.asyncio.client import ClientConnection, connect
+from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
+
+from capture import CHANNEL, CONNECT, DISCONNECT, GAP
+
+URL = "wss://public-socket.india.delta.exchange"
+RAW_DATA = Path(__file__).resolve().parent.parent / "data" / "raw"
+HOUR_NS = 3_600 * 1_000_000_000
+# The library refuses messages above 1 MiB by default. A BTCUSD snapshot is about 80 KB, but a
+# refused snapshot would mean reconnecting for ever, so leave plenty of room.
+MAX_MESSAGE_BYTES = 64 * 1024 * 1024
+
+log = logging.getLogger("record")
+
+
+@dataclass(frozen=True)
+class Timing:
+    """Every waiting time, in seconds. Kept together so that tests can shorten them."""
+
+    heartbeat_timeout: float = 35  # the server has gone silent: reconnect
+    ack_timeout: float = 10
+    snapshot_timeout: float = 30
+    resubscribe_delay: float = 5  # after a server error, and between resubscribes of one symbol
+    first_retry: float = 1  # doubles with each failed connection...
+    longest_retry: float = 60  # ...up to this
+    healthy_after: float = 60  # a connection that lasted this long resets the doubling
+    connect_spacing: float = 3  # so at most 100 connections per 5 minutes; Delta allows 150
+    too_many_requests: float = 600  # after HTTP 429
+    sync_every: float = 2  # a crash loses at most this much
+    stats_every: float = 60
+    close_timeout: float = 2
+
+
+class StopRequested(Exception):
+    """Ctrl+C or kill."""
+
+
+class ConnectionLost(Exception):
+    """The connection failed, closed or went silent. The recorder reconnects."""
+
+    def __init__(self, reason: str, retry_after: float | None = None):
+        super().__init__(reason)
+        self.retry_after = retry_after
+
+
+class SubscriptionProblem(Exception):
+    """A symbol was rejected or not acknowledged. Fatal at startup, retried later."""
+
+
+class CaptureWriter:
+    """Appends lines to one file per UTC hour and compresses each file once it is closed."""
+
+    def __init__(self, directory: Path):
+        self.directory = directory
+        self._file = None
+        self._hour = 0
+        self._compressing: list[tuple[Path, subprocess.Popen]] = []
+
+    def write(self, ns: int, payload: bytes) -> None:
+        hour = ns // HOUR_NS
+        # ">" and not "!=": if the clock is set back, stay in the same file instead of starting
+        # one that would sort before it.
+        if self._file is None or hour > self._hour:
+            self.close()
+            self._file = self._create(ns)
+            self._hour = hour
+        self._file.write(b"%d\t%b\n" % (ns, payload))
+
+    def sync(self) -> None:
+        """Forces everything written so far onto the disk, and checks on the compressors."""
+        if self._file is not None:
+            self._file.flush()
+            os.fsync(self._file.fileno())
+        for path, process in list(self._compressing):
+            if process.poll() is not None:
+                self._finish(path, process)
+
+    def close(self) -> None:
+        if self._file is None:
+            return
+        self.sync()
+        self._file.close()
+        path = Path(self._file.name)
+        self._file = None
+        # A separate process, so receiving never waits for compression. In its own session, so
+        # Ctrl+C does not reach it. --synchronous: gzip deletes the original at the end, so its
+        # output must really be on the disk by then.
+        process = subprocess.Popen(
+            ["gzip", "--synchronous", str(path)], stdin=subprocess.DEVNULL, start_new_session=True
+        )
+        self._compressing.append((path, process))
+
+    def wait_for_compression(self) -> None:
+        for path, process in list(self._compressing):
+            process.wait()
+            self._finish(path, process)
+
+    def _finish(self, path: Path, process: subprocess.Popen) -> None:
+        self._compressing.remove((path, process))
+        if process.returncode != 0:
+            log.error("gzip failed on %s (exit %d); the file stays there", path, process.returncode)
+
+    def _create(self, ns: int):
+        """Creates a file named after its start time. Never opens or replaces an existing one."""
+        self.directory.mkdir(parents=True, exist_ok=True)
+        microseconds = ns // 1000
+        while True:
+            start = time.strftime("%Y%m%dT%H%M%S", time.gmtime(microseconds // 1_000_000))
+            path = self.directory / f"{CHANNEL}_{start}.{microseconds % 1_000_000:06}Z.tsv"
+            if not path.with_name(path.name + ".gz").exists():
+                try:
+                    return open(path, "xb")  # x: fail if the file exists
+                except FileExistsError:
+                    pass
+            microseconds += 1
+
+
+@dataclass
+class Subscription:
+    """What we know about one symbol on the current connection. Times are time.monotonic()."""
+
+    subscribed_at: float = 0
+    is_retry: bool = False  # subscribed again after a gap or a server error
+    has_snapshot: bool = False
+    last_seq: int | None = None
+    ack_due: float | None = None
+    snapshot_due: float | None = None
+    resubscribe_at: float | None = None
+
+    def timers(self) -> list[float]:
+        return [t for t in (self.ack_due, self.snapshot_due, self.resubscribe_at) if t is not None]
+
+
+def request(kind: str, symbols: list[str]) -> str:
+    channels = [{"name": CHANNEL, "symbols": symbols}]
+    return json.dumps({"type": kind, "payload": {"channels": channels}})
+
+
+class Recorder:
+    def __init__(
+        self, symbols: list[str], directory: Path, url: str = URL, timing: Timing = Timing()
+    ):
+        self.symbols = symbols
+        self.url = url
+        self.timing = timing
+        self.writer = CaptureWriter(directory)
+        self.messages = 0
+        self.bytes = 0
+        self.connections = 0
+        self.gaps = 0
+        self._stop = asyncio.Event()
+        self._subscribed_once = False
+        self._heartbeat_due = 0.0
+        self._subscriptions: dict[str, Subscription] = {}
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def stats(self) -> str:
+        text = (
+            f"messages={self.messages} bytes={self.bytes}"
+            f" reconnects={max(0, self.connections - 1)} gaps={self.gaps}"
+        )
+        waiting = [s for s, sub in self._subscriptions.items() if not sub.has_snapshot]
+        return text + (f" NO SNAPSHOT YET: {' '.join(waiting)}" if waiting else "")
+
+    async def run(self) -> None:
+        """Records until stop() is called or something fatal happens."""
+        try:
+            # If one of these tasks fails, the group cancels the others, waits for them to clean
+            # up and re-raises. No error can get lost in a background task.
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(self._keep_connected())
+                tasks.create_task(self._sync_files())
+                tasks.create_task(self._print_stats())
+                tasks.create_task(self._wait_for_stop())
+        except* StopRequested:
+            log.info("stopping")
+        finally:
+            self.writer.close()
+            self.writer.wait_for_compression()
+            log.info("final: %s", self.stats())
+
+    async def _wait_for_stop(self) -> None:
+        await self._stop.wait()
+        raise StopRequested
+
+    async def _sync_files(self) -> None:
+        while True:
+            await asyncio.sleep(self.timing.sync_every)
+            self.writer.sync()
+
+    async def _print_stats(self) -> None:
+        while True:
+            await asyncio.sleep(self.timing.stats_every)
+            log.info(self.stats())
+
+    async def _keep_connected(self) -> None:
+        failures = 0
+        while True:
+            started = time.monotonic()
+            retry_after = None
+            try:
+                await self._record_connection()
+            except ConnectionLost as lost:
+                reason, retry_after = str(lost), lost.retry_after
+            except SubscriptionProblem as problem:
+                # At startup this is a mistake to fix now. Later it is probably a short problem
+                # at the exchange, and stopping would end a long recording.
+                if not self._subscribed_once:
+                    raise
+                reason = f"SUBSCRIPTION FAILED: {problem}"
+            lasted = time.monotonic() - started
+            failures = 1 if lasted >= self.timing.healthy_after else failures + 1
+            delay = self._backoff(failures) if retry_after is None else retry_after
+            delay = max(delay, self.timing.connect_spacing - lasted)
+            log.warning("%s; reconnecting in %.1f s", reason, delay)
+            await asyncio.sleep(delay)
+
+    def _backoff(self, failures: int) -> float:
+        # The exponent is capped because 2.0 ** 1024 raises OverflowError.
+        delay = min(self.timing.longest_retry, self.timing.first_retry * 2.0 ** min(failures - 1, 30))
+        # Jitter: if the exchange restarts, its clients should not all come back at the same moment.
+        return delay * random.uniform(0.5, 1.0)
+
+    async def _record_connection(self) -> None:
+        """Opens one connection and records it until it ends. Always raises."""
+        try:
+            # ping_interval=None: Delta's heartbeat is our only test for a dead connection.
+            ws = await connect(
+                self.url,
+                max_size=MAX_MESSAGE_BYTES,
+                ping_interval=None,
+                close_timeout=self.timing.close_timeout,
+            )
+        except InvalidStatus as error:
+            status = error.response.status_code
+            retry_after = self.timing.too_many_requests if status == 429 else None
+            raise ConnectionLost(f"server answered HTTP {status}", retry_after) from error
+        except (OSError, WebSocketException) as error:
+            raise ConnectionLost(f"cannot connect: {error!r}") from error
+        # Below, only ConnectionClosed means "network". An OSError would come from writing the
+        # file, for example a full disk. It must stop the recorder, not look like a lost connection.
+        self.connections += 1
+        self._write(CONNECT)
+        try:
+            await self._receive(ws)
+        except ConnectionClosed as closed:
+            raise ConnectionLost(f"connection closed: {closed}") from closed
+        finally:
+            self._write(DISCONNECT)
+            self.writer.sync()
+            await ws.close()
+
+    async def _receive(self, ws: ClientConnection) -> None:
+        self._heartbeat_due = time.monotonic() + self.timing.heartbeat_timeout
+        self._subscriptions = {symbol: Subscription() for symbol in self.symbols}
+        await ws.send(json.dumps({"type": "enable_heartbeat"}))
+        await self._subscribe(ws, self.symbols)
+        while True:
+            await self._handle_timers(ws)
+            timers = [t for sub in self._subscriptions.values() for t in sub.timers()]
+            next_timer = min(timers, default=self._heartbeat_due)
+            try:
+                async with asyncio.timeout(min(next_timer, self._heartbeat_due) - time.monotonic()):
+                    raw = await ws.recv(decode=False)  # False: keep the bytes as they are
+            except TimeoutError:
+                continue
+            self._on_message(raw)
+
+    async def _subscribe(self, ws: ClientConnection, symbols: list[str], again=False) -> None:
+        if again:
+            # The server acknowledges a repeated subscribe but sends no new snapshot, and the
+            # snapshot is what we need. Unsubscribing first gets one.
+            await ws.send(request("unsubscribe", symbols))
+        await ws.send(request("subscribe", symbols))
+        now = time.monotonic()
+        for symbol in symbols:
+            self._subscriptions[symbol] = Subscription(
+                subscribed_at=now,
+                is_retry=again,
+                last_seq=self._subscriptions[symbol].last_seq,
+                ack_due=now + self.timing.ack_timeout,
+                snapshot_due=now + self.timing.snapshot_timeout,
+            )
+
+    async def _handle_timers(self, ws: ClientConnection) -> None:
+        now = time.monotonic()
+        if now >= self._heartbeat_due:
+            raise ConnectionLost(f"no heartbeat for {self.timing.heartbeat_timeout:g} s")
+        subscriptions = list(self._subscriptions.items())
+        missing = [s for s, sub in subscriptions if sub.ack_due is not None and now >= sub.ack_due]
+        if missing:
+            raise SubscriptionProblem(
+                f"no acknowledgement for {', '.join(missing)} within {self.timing.ack_timeout:g} s"
+            )
+        for symbol, sub in subscriptions:
+            if sub.snapshot_due is not None and now >= sub.snapshot_due:
+                sub.snapshot_due = None
+                waited = f"no snapshot for {symbol} within {self.timing.snapshot_timeout:g} s"
+                if sub.is_retry:
+                    raise ConnectionLost(f"{waited} after resubscribing")
+                # Seen live: a symbol that does not exist is acknowledged like a real one.
+                log.warning("%s. Delta accepts names that do not exist, so check it", waited)
+            if sub.resubscribe_at is not None and now >= sub.resubscribe_at:
+                await self._subscribe(ws, [symbol], again=True)
+
+    def _write(self, payload: bytes) -> None:
+        self.writer.write(time.time_ns(), payload)
+
+    def _on_message(self, raw: bytes) -> None:
+        if b"\n" in raw:
+            # Changing the message is not an option, and splitting it would corrupt the file.
+            raise ValueError(f"cannot store a message with a line break on one line: {raw[:500]!r}")
+        self._write(raw)
+        self.messages += 1
+        self.bytes += len(raw)
+        try:
+            message = json.loads(raw)
+            kind = message["type"]
+            if kind == "heartbeat":
+                self._heartbeat_due = time.monotonic() + self.timing.heartbeat_timeout
+            elif kind == "subscriptions":
+                self._on_ack(message)
+            elif kind == CHANNEL:
+                self._on_book(message)
+            elif kind != "unsubscribed":
+                log.warning("recorded a message of unknown type: %r", raw[:200])
+        except (ValueError, LookupError, TypeError, AttributeError) as error:
+            log.warning("recorded a message that I cannot interpret (%r): %r", error, raw[:200])
+
+    def _on_ack(self, message: dict) -> None:
+        """"type":"subscriptions" alone does not mean success: every channel can hold an error."""
+        rejected = []
+        for channel in message["channels"]:
+            if "error" in channel:
+                rejected.append(f"{channel.get('name')}: {channel['error']}")
+            elif channel["name"] == CHANNEL:
+                for symbol in channel["symbols"]:
+                    if symbol in self._subscriptions:
+                        self._subscriptions[symbol].ack_due = None
+        if rejected:
+            raise SubscriptionProblem("rejected by the server: " + "; ".join(rejected))
+        # A symbol missing from the reply keeps its ack_due timer, which then reports it.
+        if all(sub.ack_due is None for sub in self._subscriptions.values()):
+            self._subscribed_once = True
+
+    def _on_book(self, message: dict) -> None:
+        now = time.monotonic()
+        if message["action"] == "error":
+            symbol = message["symbol"]
+            delay = self.timing.resubscribe_delay
+            log.error("server error for %s: %s", symbol, message.get("msg"))
+            if self._subscriptions[symbol].resubscribe_at is None:
+                self._subscriptions[symbol].resubscribe_at = now + delay
+            return
+        symbol, seq = message["sy"], message["seq"]
+        sub = self._subscriptions[symbol]
+        if message["action"] == "snapshot":
+            sub.has_snapshot = True
+            sub.snapshot_due = None
+        elif sub.last_seq is not None and seq != sub.last_seq + 1:
+            self.gaps += 1
+            self._write(b"%b %b %d %d" % (GAP, symbol.encode(), sub.last_seq + 1, seq))
+            log.warning("seq gap on %s: expected %d, got %d", symbol, sub.last_seq + 1, seq)
+            # After a gap the book is wrong until the next snapshot, so ask for one. If we are
+            # already waiting for one, there is nothing more to do.
+            if sub.has_snapshot and sub.resubscribe_at is None:
+                sub.resubscribe_at = max(now, sub.subscribed_at + self.timing.resubscribe_delay)
+        sub.last_seq = seq
+
+
+def symbol_name(text: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", text):
+        raise argparse.ArgumentTypeError(f"not a symbol: {text!r}")
+    return text
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Record Delta Exchange India's order book feed.")
+    parser.add_argument("symbols", nargs="*", type=symbol_name, default=["BTCUSD", "ETHUSD"])
+    parser.add_argument("--out", type=Path, default=RAW_DATA, help="default: %(default)s")
+    parser.add_argument("--url", default=URL, help=argparse.SUPPRESS)  # for the tests
+    args = parser.parse_args()
+
+    logging.Formatter.converter = time.gmtime
+    logging.basicConfig(format="%(asctime)sZ %(levelname)s %(message)s", level=logging.INFO)
+    logging.getLogger("websockets").setLevel(logging.WARNING)
+
+    recorder = Recorder(list(dict.fromkeys(args.symbols)), args.out, args.url)
+    exit_code = 0
+
+    async def record() -> None:
+        # Our own handlers, because a job started in the background begins with SIGINT ignored.
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            asyncio.get_running_loop().add_signal_handler(signum, recorder.stop)
+        log.info("recording %s to %s", " ".join(recorder.symbols), args.out)
+        await recorder.run()
+
+    try:
+        asyncio.run(record())
+    except* SubscriptionProblem as group:
+        for problem in group.exceptions:
+            log.error("SUBSCRIPTION FAILED: %s", problem)
+        exit_code = 1
+    return exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

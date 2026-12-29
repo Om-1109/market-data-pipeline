@@ -1,0 +1,558 @@
+"""Tests scripts/record.py against a fake exchange on this machine."""
+
+import asyncio
+import contextlib
+import dataclasses
+import gzip
+import signal
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from fake_exchange import (
+    HEARTBEAT,
+    SCRIPTS,
+    FakeExchange,
+    ack,
+    rejection,
+    server_error,
+    snapshot,
+    update,
+)
+
+from capture import CONNECT, DISCONNECT, read_entries
+from record import HOUR_NS, CaptureWriter, Recorder, SubscriptionProblem, Timing
+
+FAST = Timing(
+    heartbeat_timeout=0.6,
+    ack_timeout=0.4,
+    snapshot_timeout=0.4,
+    resubscribe_delay=0.1,
+    first_retry=0.01,
+    longest_retry=0.05,
+    connect_spacing=0.02,
+    too_many_requests=0.7,
+    sync_every=0.05,
+    stats_every=0.1,
+    close_timeout=0.2,
+)
+
+
+async def healthy(client) -> None:
+    await client.accept()
+    await client.stay_alive()
+
+
+class RecorderTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.directory = Path(folder.name)
+
+    def files(self) -> list[str]:
+        return sorted(path.name for path in self.directory.iterdir())
+
+    def payloads(self) -> list[bytes]:
+        paths = sorted(self.directory.iterdir())
+        entries = list(read_entries(paths))
+        self.assertNotIn(None, [entry.ns for entry in entries], "broken line in the capture")
+        return [entry.payload for entry in entries]
+
+    @contextlib.asynccontextmanager
+    async def recording(self, exchange, symbols=("BTCUSD",), timing=FAST):
+        """Runs a recorder. Yields it with a function that waits for a condition."""
+        recorder = Recorder(list(symbols), self.directory, exchange.url, timing)
+        task = asyncio.create_task(recorder.run())
+
+        async def until(condition):
+            async with asyncio.timeout(10):
+                while not condition():
+                    if task.done():
+                        task.result()  # raises the recorder's own error, if it has one
+                        self.fail("the recorder stopped by itself")
+                    await asyncio.sleep(0.01)
+
+        try:
+            yield recorder, until
+        finally:
+            recorder.stop()
+            await asyncio.wait_for(asyncio.wait([task]), 10)
+        await task
+
+    # --- what gets written
+
+    async def test_messages_are_saved_exactly_as_received(self):
+        odd = [
+            '{ "type" : "heartbeat" ,\t"x" : "\\u20b9 and \u20b9" }',  # spaces, a tab, two rupee signs
+            '{"type":"brand_new_type"}',
+            "this is not JSON",
+            '["neither", "is", "this", "an", "object"]',
+            '{"type":"ob_updates","action":"update"}',  # fields missing
+        ]
+
+        async def script(client):
+            await client.accept()
+            await client.send(*odd)
+            await client.stay_alive()
+
+        before = time.time_ns()
+        async with FakeExchange(script) as exchange:
+            with self.assertLogs("record", "WARNING"):
+                async with self.recording(exchange) as (recorder, until):
+                    await until(lambda: recorder.messages > 2 + len(odd))
+        payloads = self.payloads()
+        self.assertEqual(payloads[0], CONNECT)
+        self.assertEqual(payloads[-1], DISCONNECT)
+        self.assertEqual(payloads[1:3], [ack("BTCUSD").encode(), snapshot("BTCUSD", 10).encode()])
+        self.assertEqual(payloads[3 : 3 + len(odd)], [text.encode() for text in odd])
+        times = [entry.ns for entry in read_entries(sorted(self.directory.iterdir()))]
+        self.assertEqual(times, sorted(times))
+        self.assertLess(before, times[0])
+        self.assertLess(times[-1], time.time_ns())
+
+    async def test_a_message_with_a_line_break_stops_the_recorder(self):
+        async def script(client):
+            await client.accept()
+            await client.send('{"type":\n"heartbeat"}')
+            await client.stay_alive()
+
+        async with FakeExchange(script) as exchange:
+            with self.assertRaises(ExceptionGroup) as caught:
+                async with self.recording(exchange) as (_, until):
+                    await until(lambda: False)
+        self.assertIn("line break", str(caught.exception.exceptions[0]))
+        self.assertEqual(self.payloads()[-1], DISCONNECT)
+
+    async def test_a_disk_error_stops_the_recorder(self):
+        # It must not be mistaken for a network error, or the recorder would reconnect for ever
+        # while saving nothing.
+        async with FakeExchange(healthy) as exchange:
+            with self.assertRaises(ExceptionGroup) as caught:
+                async with self.recording(exchange) as (recorder, until):
+                    await until(lambda: recorder.messages > 2)
+
+                    def full(ns, payload):
+                        raise OSError(28, "No space left on device")
+
+                    recorder.writer.write = full
+                    await until(lambda: False)
+        self.assertIsNotNone(caught.exception.subgroup(OSError))
+        self.assertEqual(len(exchange.attempts), 1)
+
+    async def test_statistics_are_printed(self):
+        async with FakeExchange(healthy) as exchange:
+            with self.assertLogs("record", "INFO") as logs:
+                async with self.recording(exchange) as (_, until):
+                    await until(lambda: len(logs.output) >= 3)
+        self.assertRegex(logs.output[-3], r"messages=\d+ bytes=\d+ reconnects=0 gaps=0$")
+
+    # --- staying connected
+
+    async def test_reconnects_when_the_connection_closes(self):
+        async def closes(client):
+            await client.accept()
+
+        async with FakeExchange(closes, healthy) as exchange:
+            with self.assertLogs("record", "WARNING") as logs:
+                async with self.recording(exchange) as (recorder, until):
+                    await until(lambda: recorder.connections == 2 and recorder.messages > 4)
+        self.assertIn("connection closed", logs.output[0])
+        markers = [p for p in self.payloads() if p.startswith(b"#")]
+        self.assertEqual(markers, [CONNECT, DISCONNECT, CONNECT, DISCONNECT])
+        self.assertIn("reconnects=1", recorder.stats())
+        subscribes = [symbols for kind, symbols in exchange.requests if kind == "subscribe"]
+        self.assertEqual(subscribes, [["BTCUSD"], ["BTCUSD"]])
+
+    async def test_reconnects_when_only_heartbeats_stop(self):
+        async def no_heartbeats(client):
+            await client.accept(seq=10)
+            for seq in range(11, 10_000):  # book data keeps flowing
+                await client.send(update("BTCUSD", seq))
+                await asyncio.sleep(0.02)
+
+        async with FakeExchange(no_heartbeats, healthy) as exchange:
+            with self.assertLogs("record", "WARNING") as logs:
+                async with self.recording(exchange) as (recorder, until):
+                    await until(lambda: recorder.connections == 2)
+                    # With heartbeats, the second connection must outlive the timeout.
+                    await asyncio.sleep(2 * FAST.heartbeat_timeout)
+                    self.assertEqual(recorder.connections, 2)
+        self.assertIn("no heartbeat for 0.6 s", logs.output[0])
+        waited = exchange.attempts[1] - exchange.attempts[0]
+        self.assertGreaterEqual(waited, FAST.heartbeat_timeout)
+
+    async def test_asks_for_heartbeats(self):
+        async with FakeExchange(healthy) as exchange:
+            async with self.recording(exchange) as (recorder, until):
+                await until(lambda: recorder.messages > 2)
+        self.assertIn(("enable_heartbeat", []), exchange.requests)
+
+    async def test_http_429_waits_much_longer(self):
+        async with FakeExchange(429, healthy) as exchange:
+            with self.assertLogs("record", "WARNING") as logs:
+                async with self.recording(exchange) as (recorder, until):
+                    await until(lambda: recorder.connections == 1)
+        self.assertIn("HTTP 429; reconnecting in 0.7 s", logs.output[0])
+        waited = exchange.attempts[1] - exchange.attempts[0]
+        self.assertGreaterEqual(waited, FAST.too_many_requests)
+        self.assertEqual(Timing().too_many_requests, 600)
+
+    async def test_other_http_errors_use_the_normal_backoff(self):
+        async with FakeExchange(503, 503, healthy) as exchange:
+            with self.assertLogs("record", "WARNING"):
+                async with self.recording(exchange) as (recorder, until):
+                    await until(lambda: recorder.connections == 1)
+        self.assertLess(exchange.attempts[2] - exchange.attempts[0], FAST.too_many_requests)
+
+    async def test_connection_attempts_are_spaced_out(self):
+        async def closes(client):
+            pass
+
+        timing = dataclasses.replace(FAST, connect_spacing=0.1, first_retry=0.001, longest_retry=0.001)
+        async with FakeExchange(closes) as exchange:
+            with self.assertLogs("record", "WARNING"):
+                async with self.recording(exchange, timing=timing) as (_, until):
+                    await until(lambda: len(exchange.attempts) == 6)
+        gaps = [b - a for a, b in zip(exchange.attempts, exchange.attempts[1:])]
+        self.assertGreater(min(gaps), 0.095)
+        # The real setting must stay below Delta's limit of 150 connections per 5 minutes.
+        self.assertLess(300 / Timing().connect_spacing, 150)
+
+    def test_backoff_doubles_up_to_a_limit(self):
+        recorder = Recorder(["BTCUSD"], self.directory)
+        for failures, longest in [(1, 1), (2, 2), (5, 16), (7, 60), (5000, 60)]:
+            delays = [recorder._backoff(failures) for _ in range(200)]
+            self.assertLessEqual(max(delays), longest)
+            self.assertGreaterEqual(min(delays), longest / 2)
+            self.assertGreater(len(set(delays)), 100, "no jitter")
+
+    # --- gaps and server errors
+
+    async def test_a_gap_is_recorded_and_repaired_with_a_new_snapshot(self):
+        async def script(client):
+            await client.accept(seq=10)
+            await client.send(update("BTCUSD", 11), update("BTCUSD", 14))  # 12 and 13 are missing
+            await client.accept(seq=500)  # a snapshot may have any seq
+            await client.send(update("BTCUSD", 501))
+            await client.stay_alive()
+
+        async with FakeExchange(script) as exchange:
+            with self.assertLogs("record", "WARNING") as logs:
+                async with self.recording(exchange) as (recorder, until):
+                    await until(lambda: update("BTCUSD", 501).encode() in self.written(recorder))
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("seq gap on BTCUSD: expected 12, got 14", logs.output[0])
+        self.assertEqual(recorder.gaps, 1)
+        self.assertEqual(recorder.connections, 1)
+        payloads = self.payloads()
+        # The message after the gap is kept, and the marker follows it.
+        place = payloads.index(update("BTCUSD", 14).encode())
+        self.assertEqual(payloads[place + 1], b"#GAP BTCUSD 12 14")
+        # Subscribing twice gives no new snapshot on the real server, so unsubscribe comes first.
+        self.assertEqual(
+            exchange.requests[1:],
+            [("subscribe", ["BTCUSD"]), ("unsubscribe", ["BTCUSD"]), ("subscribe", ["BTCUSD"])],
+        )
+
+    def written(self, recorder) -> list[bytes]:
+        """What is in the open file so far."""
+        recorder.writer.sync()
+        return [entry.payload for entry in read_entries(sorted(self.directory.glob("*.tsv")))]
+
+    async def test_seq_is_tracked_per_symbol(self):
+        async def script(client):
+            await client.expect_subscribe()
+            await client.send(ack("BTCUSD", "ETHUSD"), snapshot("BTCUSD", 10), snapshot("ETHUSD", 900))
+            await client.send(update("BTCUSD", 11), update("ETHUSD", 901), update("BTCUSD", 12))
+            await client.stay_alive()
+
+        async with FakeExchange(script) as exchange:
+            async with self.recording(exchange, ["BTCUSD", "ETHUSD"]) as (recorder, until):
+                await until(lambda: recorder.messages > 6)
+        self.assertEqual(recorder.gaps, 0)
+
+    async def test_a_repeated_message_counts_as_a_gap(self):
+        async def script(client):
+            await client.accept(seq=10)
+            await client.send(update("BTCUSD", 11), update("BTCUSD", 11))
+            await client.stay_alive()
+
+        async with FakeExchange(script) as exchange:
+            with self.assertLogs("record", "WARNING"):
+                async with self.recording(exchange) as (recorder, until):
+                    await until(lambda: recorder.gaps == 1)
+        self.assertIn(b"#GAP BTCUSD 12 11", self.payloads())
+
+    async def test_many_gaps_do_not_cause_a_flood_of_requests(self):
+        async def script(client):
+            await client.accept(seq=10)
+            for seq in range(20, 2000, 10):  # every update has a gap before it
+                await client.send(update("BTCUSD", seq))
+            await client.accept(seq=5000)
+            await client.stay_alive()
+
+        async with FakeExchange(script) as exchange:
+            with self.assertLogs("record", "WARNING"):
+                async with self.recording(exchange) as (recorder, until):
+                    await until(lambda: snapshot("BTCUSD", 5000).encode() in self.written(recorder))
+        self.assertEqual(recorder.gaps, 198)
+        self.assertEqual([kind for kind, _ in exchange.requests].count("unsubscribe"), 1)
+
+    async def test_no_snapshot_after_a_resubscribe_means_reconnect(self):
+        async def ignores_resubscribe(client):
+            await client.accept(seq=10)
+            await client.send(update("BTCUSD", 15))
+            symbols = await client.expect_subscribe()
+            await client.send(ack(*symbols))
+            await client.stay_alive()
+
+        async with FakeExchange(ignores_resubscribe, healthy) as exchange:
+            with self.assertLogs("record", "WARNING") as logs:
+                async with self.recording(exchange) as (recorder, until):
+                    await until(lambda: recorder.connections == 2)
+        self.assertIn("no snapshot for BTCUSD within 0.4 s after resubscribing", logs.output[1])
+
+    async def test_a_server_error_resubscribes_only_that_symbol_after_a_delay(self):
+        times = {}
+
+        async def script(client):
+            loop = asyncio.get_running_loop()
+            await client.expect_subscribe()
+            await client.send(ack("BTCUSD", "ETHUSD"), snapshot("BTCUSD", 10), server_error("ETHUSD"))
+            times["error"] = loop.time()
+            await client.accept(seq=900)
+            times["resubscribed"] = loop.time()
+            await client.stay_alive()
+
+        async with FakeExchange(script) as exchange:
+            with self.assertLogs("record", "ERROR") as logs:
+                async with self.recording(exchange, ["BTCUSD", "ETHUSD"]) as (recorder, until):
+                    await until(lambda: "resubscribed" in times and "SNAPSHOT" not in recorder.stats())
+        self.assertIn("server error for ETHUSD: made-up failure", logs.output[0])
+        self.assertEqual(exchange.requests[-1], ("subscribe", ["ETHUSD"]))
+        self.assertGreater(times["resubscribed"] - times["error"], 0.9 * FAST.resubscribe_delay)
+        self.assertEqual(recorder.connections, 1)
+
+    # --- "type":"subscriptions" does not mean success
+
+    async def assert_startup_fails(self, reply: list[str], expected: str):
+        async def script(client):
+            await client.expect_subscribe()
+            await client.send(*reply)
+            await client.stay_alive()
+
+        async with FakeExchange(script) as exchange:
+            with self.assertRaises(ExceptionGroup) as caught:
+                async with self.recording(exchange, ["BTCUSD", "ETHUSD"]) as (_, until):
+                    await until(lambda: False)
+        (problem,) = caught.exception.exceptions
+        self.assertIsInstance(problem, SubscriptionProblem)
+        self.assertIn(expected, str(problem))
+        self.assertEqual(len(exchange.attempts), 1, "it must not retry at startup")
+        self.assertIn(reply[0].encode(), self.payloads(), "the reply itself must be recorded")
+
+    async def test_full_success(self):
+        async with FakeExchange(healthy) as exchange:
+            async with self.recording(exchange, ["BTCUSD", "ETHUSD"]) as (recorder, until):
+                await until(lambda: recorder.messages > 3)
+                await asyncio.sleep(1.5 * FAST.ack_timeout)
+                self.assertEqual(recorder.connections, 1)
+                self.assertNotIn("SNAPSHOT", recorder.stats())
+
+    async def test_full_rejection_stops_at_startup(self):
+        await self.assert_startup_fails([rejection("no such channel")], "ob_updates: no such channel")
+
+    async def test_mixed_reply_stops_at_startup(self):
+        mixed = (
+            '{"channels":[{"name":"ob_updates","symbols":["BTCUSD","ETHUSD"]},'
+            '{"error":"made-up reason","name":"ob_updates"}],"type":"subscriptions"}'
+        )
+        await self.assert_startup_fails([mixed], "ob_updates: made-up reason")
+
+    async def test_missing_symbol_stops_at_startup(self):
+        await self.assert_startup_fails([ack("BTCUSD")], "no acknowledgement for ETHUSD within 0.4 s")
+
+    async def test_ack_split_over_two_messages_is_fine(self):
+        async def script(client):
+            await client.expect_subscribe()
+            await client.send(ack("BTCUSD"), ack("ETHUSD"))
+            await client.send(snapshot("BTCUSD", 1), snapshot("ETHUSD", 1))
+            await client.stay_alive()
+
+        async with FakeExchange(script) as exchange:
+            async with self.recording(exchange, ["BTCUSD", "ETHUSD"]) as (recorder, until):
+                await until(lambda: recorder.messages > 4)
+                await asyncio.sleep(1.5 * FAST.ack_timeout)
+                self.assertEqual(recorder.connections, 1)
+
+    async def test_rejection_after_a_reconnect_is_logged_and_retried(self):
+        async def closes(client):
+            await client.accept()
+
+        async def rejects(client):
+            await client.expect_subscribe()
+            await client.send(rejection("down for maintenance"))
+            await client.stay_alive()
+
+        async with FakeExchange(closes, rejects, rejects, healthy) as exchange:
+            with self.assertLogs("record", "WARNING") as logs:
+                async with self.recording(exchange) as (recorder, until):
+                    await until(lambda: recorder.connections == 4 and "SNAPSHOT" not in recorder.stats())
+        failures = [line for line in logs.output if "SUBSCRIPTION FAILED" in line]
+        self.assertEqual(len(failures), 2)
+        self.assertIn("down for maintenance", failures[0])
+
+    async def test_warns_when_a_symbol_gets_no_snapshot(self):
+        async def script(client):
+            symbols = await client.expect_subscribe()
+            await client.send(ack(*symbols), snapshot("BTCUSD", 1))  # and nothing for TYPO
+            await client.stay_alive()
+
+        async with FakeExchange(script) as exchange:
+            with self.assertLogs("record", "WARNING") as logs:
+                async with self.recording(exchange, ["BTCUSD", "TYPO"]) as (recorder, until):
+                    await until(lambda: logs.output)
+                    self.assertIn("NO SNAPSHOT YET: TYPO", recorder.stats())
+                    await asyncio.sleep(0.2)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("no snapshot for TYPO within 0.4 s", logs.output[0])
+        self.assertEqual(recorder.connections, 1)
+
+
+class WriterTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.directory = Path(folder.name)
+
+    def test_a_new_file_starts_with_every_utc_hour(self):
+        hour = 500_000 * HOUR_NS
+        writer = CaptureWriter(self.directory)
+        writer.write(hour + 1000, b"first")
+        writer.write(hour + HOUR_NS - 1, b"last of the hour")
+        writer.write(hour + HOUR_NS, b"next hour")
+        writer.write(hour + HOUR_NS - 5, b"clock set back a little")
+        writer.close()
+        writer.wait_for_compression()
+        names = sorted(path.name for path in self.directory.iterdir())
+        self.assertEqual(
+            names,
+            ["ob_updates_20270115T080000.000001Z.tsv.gz", "ob_updates_20270115T090000.000000Z.tsv.gz"],
+        )
+        contents = [gzip.decompress((self.directory / name).read_bytes()) for name in names]
+        self.assertEqual(
+            contents,
+            [
+                b"%d\tfirst\n%d\tlast of the hour\n" % (hour + 1000, hour + HOUR_NS - 1),
+                b"%d\tnext hour\n%d\tclock set back a little\n" % (hour + HOUR_NS, hour + HOUR_NS - 5),
+            ],
+        )
+
+    def test_a_restart_never_touches_an_old_file(self):
+        ns = 500_000 * HOUR_NS
+        for text in (b"one", b"two", b"three"):  # three runs that start at the same moment
+            writer = CaptureWriter(self.directory)
+            writer.write(ns, text)
+            if text != b"two":  # the second run crashes: its file is never compressed
+                writer.close()
+                writer.wait_for_compression()
+            else:
+                writer.sync()
+                writer._file.close()
+        paths = sorted(self.directory.iterdir())
+        self.assertEqual([entry.payload for entry in read_entries(paths)], [b"one", b"two", b"three"])
+
+    def test_a_failed_compression_is_reported_and_keeps_the_file(self):
+        writer = CaptureWriter(self.directory)
+        writer.write(500_000 * HOUR_NS, b"precious")
+        path = Path(writer._file.name)
+        path.with_name(path.name + ".gz").write_bytes(b"in the way")  # gzip refuses to overwrite it
+        writer.close()
+        with self.assertLogs("record", "ERROR") as logs:
+            writer.wait_for_compression()
+        self.assertIn("gzip failed", logs.output[0])
+        self.assertIn(b"precious", path.read_bytes())
+
+
+class SignalTest(unittest.IsolatedAsyncioTestCase):
+    """Runs the real script as its own process and stops it from outside."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.directory = Path(folder.name)
+
+    async def start(self, exchange, *symbols, before_start=None):
+        return await asyncio.create_subprocess_exec(
+            sys.executable, SCRIPTS / "record.py", "--url", exchange.url, "--out", self.directory,
+            *symbols, stderr=asyncio.subprocess.PIPE, preexec_fn=before_start,
+        )  # fmt: skip
+
+    async def until_receiving(self, exchange):
+        async with asyncio.timeout(20):
+            while "subscribe" not in [kind for kind, _ in exchange.requests]:
+                await asyncio.sleep(0.02)
+        await asyncio.sleep(0.3)
+
+    async def assert_stops_cleanly(self, *signals, before_start=None):
+        async with FakeExchange(healthy) as exchange:
+            process = await self.start(exchange, before_start=before_start)
+            await self.until_receiving(exchange)
+            for signum in signals:
+                process.send_signal(signum)
+            _, log = await asyncio.wait_for(process.communicate(), 10)
+        self.assertEqual(process.returncode, 0, log.decode())
+        (path,) = self.directory.iterdir()
+        self.assertEqual(path.suffix, ".gz")
+        payloads = [entry.payload for entry in read_entries([path])]
+        self.assertEqual((payloads[0], payloads[-1]), (CONNECT, DISCONNECT))
+        self.assertIn(HEARTBEAT.encode(), payloads)
+        self.assertNotIn(b"Traceback", log)
+
+    async def test_ctrl_c(self):
+        await self.assert_stops_cleanly(signal.SIGINT)
+
+    async def test_impatient_ctrl_c(self):
+        # `timeout` also passes Ctrl+C on, so the recorder gets it twice even from one key press.
+        await self.assert_stops_cleanly(signal.SIGINT, signal.SIGINT, signal.SIGINT)
+
+    async def test_kill(self):
+        await self.assert_stops_cleanly(signal.SIGTERM)
+
+    async def test_ctrl_c_when_started_in_the_background(self):
+        # A shell starts background jobs with SIGINT ignored, and Python then leaves it ignored.
+        def like_a_shell():
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+        await self.assert_stops_cleanly(signal.SIGINT, before_start=like_a_shell)
+
+    async def test_a_crash_loses_only_the_last_seconds(self):
+        async with FakeExchange(healthy) as exchange:
+            process = await self.start(exchange)
+            await self.until_receiving(exchange)
+            await asyncio.sleep(Timing().sync_every + 0.5)
+            process.kill()  # SIGKILL: the recorder gets no chance to clean up
+            await process.communicate()
+        (path,) = self.directory.iterdir()
+        self.assertEqual(path.suffix, ".tsv")
+        entries = [entry for entry in read_entries([path]) if entry.ns is not None]
+        self.assertGreater(entries[-1].ns - entries[0].ns, 1_500_000_000)
+
+    async def test_startup_rejection_exits_non_zero_with_a_clear_error(self):
+        async def script(client):
+            await client.expect_subscribe()
+            await client.send(rejection("made-up reason"))
+            await client.stay_alive()
+
+        async with FakeExchange(script) as exchange:
+            process = await self.start(exchange, "NOTREAL")
+            _, log = await asyncio.wait_for(process.communicate(), 20)
+        self.assertEqual(process.returncode, 1)
+        self.assertIn(b"SUBSCRIPTION FAILED: rejected by the server: ob_updates: made-up reason", log)
+        self.assertNotIn(b"Traceback", log)
+
+
+if __name__ == "__main__":
+    unittest.main()
