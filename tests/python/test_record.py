@@ -667,6 +667,50 @@ class RecorderTest(unittest.IsolatedAsyncioTestCase):
             [ack("BTCUSD"), rejection("delisted")], "rejected by the server: ob_updates: delisted"
         )
 
+    async def test_a_rejection_of_the_whole_request_is_retried_symbol_by_symbol(self):
+        # One bad symbol may get the request for all symbols rejected.
+        async def script(client):
+            async def answer():
+                while True:
+                    symbols = await client.expect_subscribe()
+                    if "ETHUSD" in symbols:
+                        await client.send(rejection("delisted"))
+                    else:
+                        await client.send(ack(*symbols), snapshot("BTCUSD", 7))
+
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(answer())
+                tasks.create_task(client.stay_alive())
+
+        async with FakeExchange(closes, script) as exchange:
+            with self.assertLogs("record", "WARNING"):
+                async with self.recording(exchange, ["ETHUSD", "BTCUSD"]) as (recorder, until):
+                    await until(lambda: snapshot("BTCUSD", 7).encode() in self.written(recorder))
+                    await asyncio.sleep(0.5)
+                    self.assertEqual(recorder.connections, 2)
+        self.assertGreater(exchange.requests.count(("subscribe", ["ETHUSD"])), 1)
+        self.assertEqual(exchange.requests.count(("subscribe", ["BTCUSD"])), 1)
+
+    async def test_repeated_server_errors_do_not_postpone_the_repair(self):
+        async def script(client):
+            await client.accept(seq=1)
+
+            async def errors():
+                while True:
+                    await client.send(server_error("BTCUSD"), HEARTBEAT)
+                    await asyncio.sleep(0.02)
+
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(errors())
+                await client.expect_subscribe()
+
+        async with FakeExchange(script) as exchange:
+            with self.assertLogs("record", "WARNING"):
+                async with self.recording(exchange) as (_, until):
+                    await until(lambda: ("unsubscribe", ["BTCUSD"]) in exchange.requests)
+                    waited = asyncio.get_running_loop().time() - exchange.attempts[0]
+        self.assertLess(waited, 5 * FAST.resubscribe_delay)
+
     async def test_backoff_of_a_symbol_is_limited_and_restarts_after_a_snapshot(self):
         recorder = Recorder(["ETHUSD"], self.directory)
         sub = recorder._subscriptions["ETHUSD"] = Subscription()

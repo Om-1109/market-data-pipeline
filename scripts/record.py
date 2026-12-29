@@ -453,13 +453,20 @@ class Recorder:
             log.error("SUBSCRIPTION FAILED: %s", reason)
         for symbol in symbols:
             self._retry_symbol(symbol, f"SUBSCRIPTION FAILED for {symbol}: {reason}", now)
-        self._reconnect_if_nothing_works()
+        # One bad symbol can fail a request for several. A new connection would send the same
+        # request again, so first let each symbol be asked for alone.
+        if len(symbols) == 1:
+            self._reconnect_if_nothing_works()
 
     def _on_book(self, message: dict) -> None:
         now = time.monotonic()
         if message["action"] == "error":
             symbol = message["symbol"]
-            self._retry_symbol(symbol, f"server error for {symbol}: {message.get('msg')}", now)
+            problem = f"server error for {symbol}: {message.get('msg')}"
+            if self._subscriptions[symbol].resubscribe_at is None:
+                self._retry_symbol(symbol, problem, now)
+            else:  # already planned; repeated errors must not push it further away
+                log.error("%s", problem)
             return
         symbol, seq = message["sy"], message["seq"]
         sub = self._subscriptions[symbol]
