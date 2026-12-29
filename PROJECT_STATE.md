@@ -83,7 +83,12 @@ binary log, new benchmarks, fuzz targets, C++ WebSocket client, stats.
 - The new CI job `recorder tests` has not run on GitHub yet. CI runs on pull requests
   and on pushes to `main`, not on other pushes.
 - Recorder: how it behaves when the laptop really sleeps is UNTESTED; the tests only
-  freeze the program.
+  freeze the program. How Delta answers a request with one bad and one good symbol after
+  a reconnect is not known; both a partial and a complete rejection are handled.
+- Do not combine `nohup` with `timeout` on the laptop: after the terminal closes, its
+  `timeout` (uutils 0.10.0) no longer ends the recording.
+- `verify_capture.py` fails if a symbol from an earlier run is missing in a later one. Use
+  another folder (`--out`) to record other symbols.
 - The perf part of `scripts/env_report.sh` is UNTESTED against real perf output.
 - Feed: the checksum of an *update* is not confirmed yet; it needs an order book
   (`docs/protocol.md`).
