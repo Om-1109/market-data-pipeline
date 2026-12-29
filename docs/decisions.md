@@ -148,7 +148,8 @@ Records without a status line are still in force.
   this can change number formats and field order, and the checksum depends on the
   exact price text. (c) Capture network packets: complete, but encrypted.
 - **Consequences:** Any later step can be repeated on the same data. Files are bigger
-  than typed records (gzip helps a lot), and every reader has to parse JSON. A
-  message that contains a line break cannot be stored on one line, so the recorder
-  stops with an error if one ever arrives, instead of changing it. Real captures are
-  never committed, because Delta's terms of use restrict republishing its data.
+  than typed records (gzip helps a lot), and every reader has to parse JSON. There
+  is one exception: a message that contains a line break would break the format, so it
+  is stored as `#ESCAPED` plus JSON text, from which `unescape()` in
+  `scripts/capture.py` restores the exact bytes. None has been seen so far. Real
+  captures are never committed, because Delta's terms of use restrict republishing.

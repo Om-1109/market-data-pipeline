@@ -14,7 +14,16 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from capture import CHANNEL, CONNECT, DISCONNECT, GAP, checksum, read_entries
+from capture import (
+    CHANNEL,
+    CONNECT,
+    DISCONNECT,
+    ESCAPED,
+    GAP,
+    checksum,
+    read_entries,
+    unescape,
+)
 
 
 def seconds(ns: int) -> str:
@@ -105,11 +114,16 @@ def examine(paths: list[Path]) -> Report:
             end_connection(ns, where)
         elif payload.startswith(GAP + b" "):
             pass  # the recorder's own note; we look for gaps ourselves
-        elif payload.startswith(b"#"):
+        elif payload.startswith(b"#") and not payload.startswith(ESCAPED + b" "):
             report.problems.append(f"{where}: unknown marker {payload[:60]!r}")
         else:
             report.silence.message(ns, where)
             try:
+                if payload.startswith(ESCAPED):
+                    payload = unescape(payload)
+                    report.problems.append(
+                        f"{where}: the message contained a line break: {payload[:120]!r}"
+                    )
                 examine_message(report, where, ns, json.loads(payload))
             except (ValueError, LookupError, TypeError, AttributeError) as error:
                 report.problems.append(f"{where}: cannot interpret ({error!r}): {payload[:120]!r}")

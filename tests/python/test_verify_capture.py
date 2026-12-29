@@ -10,7 +10,7 @@ from pathlib import Path
 
 from fake_exchange import HEARTBEAT, SCRIPTS, ack, rejection, server_error, snapshot, update
 
-from capture import checksum
+from capture import checksum, escape, unescape
 from verify_capture import add_price_format_problems, examine
 
 SECOND = 1_000_000_000
@@ -77,6 +77,20 @@ class VerifyCaptureTest(unittest.TestCase):
     def test_a_repeated_seq_is_a_gap(self):
         found = self.problems((1, snapshot("BTCUSD", 7)), (2, update("BTCUSD", 7)))
         self.assertEqual(found, ["x.tsv:2: seq gap on BTCUSD: expected 8, got 7"])
+
+    def test_a_message_with_a_line_break_is_reported_and_still_checked(self):
+        text = update("BTCUSD", 8).replace(", ", ",\n").encode()
+        path = self.write(
+            "x.tsv", (1, snapshot("BTCUSD", 7)), (2, escape(text).decode()), (3, update("BTCUSD", 9))
+        )
+        report = self.examine(path)
+        self.assertEqual(report.symbols["BTCUSD"].messages, {"snapshot": 1, "update": 2})
+        (problem,) = report.problems  # and no gap
+        self.assertIn("x.tsv:2: the message contained a line break", problem)
+
+    def test_a_damaged_escaped_message_is_a_problem(self):
+        (problem,) = self.problems((1, '#ESCAPED "cut off'))
+        self.assertIn("cannot interpret", problem)
 
     def test_silence_until_the_end_of_a_connection_counts(self):
         lines = [
@@ -198,6 +212,14 @@ class VerifyCaptureTest(unittest.TestCase):
         self.assertIn("seq gaps        100\n", result.stdout)
         self.assertIn("PROBLEM BTCUSD: 1 prices with fewer decimals than usual", result.stdout)
         self.assertIn("... and 51 more problems", result.stdout)
+
+
+class EscapeTest(unittest.TestCase):
+    def test_every_byte_survives_on_one_line(self):
+        for raw in (bytes(range(256)), b"\n", b'"\\\n\\n', "\u20b9\n\U0001f600".encode(), b"\xed\xb2\x80\n"):
+            saved = escape(raw)
+            self.assertNotIn(b"\n", saved)
+            self.assertEqual(unescape(saved), raw)
 
 
 class ChecksumTest(unittest.TestCase):

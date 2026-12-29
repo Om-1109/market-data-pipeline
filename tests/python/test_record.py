@@ -25,7 +25,7 @@ from fake_exchange import (
 )
 
 import record
-from capture import CONNECT, DISCONNECT, read_entries
+from capture import CONNECT, DISCONNECT, ESCAPED, read_entries, unescape
 from record import HOUR_NS, CaptureWriter, Recorder, SubscriptionProblem, Timing
 
 FAST = Timing(
@@ -94,6 +94,7 @@ class RecorderTest(unittest.IsolatedAsyncioTestCase):
     async def test_messages_are_saved_exactly_as_received(self):
         odd = [
             '{ "type" : "heartbeat" ,\t"x" : "\\u20b9 and \u20b9" }',  # spaces, a tab, two rupee signs
+            ' \t{"type":"heartbeat"} \r',  # spaces and a carriage return at the ends
             '{"type":"brand_new_type"}',
             "this is not JSON",
             '["neither", "is", "this", "an", "object"]',
@@ -120,18 +121,64 @@ class RecorderTest(unittest.IsolatedAsyncioTestCase):
         self.assertLess(before, times[0])
         self.assertLess(times[-1], time.time_ns())
 
-    async def test_a_message_with_a_line_break_stops_the_recorder(self):
+    async def test_a_message_with_a_line_break_is_saved_on_one_line(self):
+        broken_up = [
+            '{"type":\n"heartbeat"}\n',
+            update("BTCUSD", 11).replace(", ", ",\r\n"),  # must still count for the seq check
+            'not JSON "\\\n\t \u20b9',
+        ]
+
         async def script(client):
-            await client.accept()
-            await client.send('{"type":\n"heartbeat"}')
+            await client.accept(seq=10)
+            await client.send(*broken_up, update("BTCUSD", 12))
             await client.stay_alive()
 
         async with FakeExchange(script) as exchange:
-            with self.assertRaises(ExceptionGroup) as caught:
-                async with self.recording(exchange) as (_, until):
-                    await until(lambda: False)
-        self.assertIn("line break", str(caught.exception.exceptions[0]))
-        self.assertEqual(self.payloads()[-1], DISCONNECT)
+            with self.assertLogs("record", "WARNING") as logs:
+                async with self.recording(exchange) as (recorder, until):
+                    await until(lambda: update("BTCUSD", 12).encode() in self.written(recorder))
+                    self.assertEqual(recorder.connections, 1)
+        saved = [p for p in self.payloads() if p.startswith(ESCAPED)]
+        self.assertEqual([unescape(p) for p in saved], [text.encode() for text in broken_up])
+        warnings = [line for line in logs.output if "contains a line break" in line]
+        self.assertEqual(len(warnings), 3)
+        self.assertEqual(recorder.gaps, 0)
+
+    async def test_messages_that_waited_while_the_recorder_was_frozen_are_saved(self):
+        # Like Ctrl+Z and fg, or a laptop that sleeps: afterwards every timer has run out, but the
+        # connection still works and messages are waiting.
+        waiting = [update("BTCUSD", seq) for seq in range(11, 311)]
+
+        async def script(client):
+            await client.accept(seq=10)
+            await asyncio.sleep(0.1)
+            await client.send(*waiting)
+            time.sleep(FAST.heartbeat_timeout + 1.5)  # blocks the recorder too: same thread
+            await client.stay_alive()
+
+        async with FakeExchange(script) as exchange:
+            with self.assertLogs("record", "WARNING") as logs:
+                async with self.recording(exchange) as (recorder, until):
+                    await until(lambda: waiting[-1].encode() in self.written(recorder))
+                    await asyncio.sleep(2 * FAST.heartbeat_timeout)
+                    self.assertEqual(recorder.connections, 1)
+        self.assertIn("frozen", logs.output[0])
+        saved = [p for p in self.payloads() if b'"update"' in p]
+        self.assertEqual(saved, [text.encode() for text in waiting])
+
+    async def test_a_connection_that_died_while_the_recorder_was_frozen_is_replaced(self):
+        async def script(client):
+            await client.accept()
+            await asyncio.sleep(0.1)
+            time.sleep(FAST.heartbeat_timeout + 1.5)
+            while True:  # never a heartbeat again
+                await client.request()
+
+        async with FakeExchange(script, healthy) as exchange:
+            with self.assertLogs("record", "WARNING") as logs:
+                async with self.recording(exchange) as (recorder, until):
+                    await until(lambda: recorder.connections == 2)
+        self.assertIn("no heartbeat", logs.output[1])
 
     async def test_a_disk_error_stops_the_recorder(self):
         # It must not be mistaken for a network error, or the recorder would reconnect for ever
@@ -629,6 +676,15 @@ class WriterTest(unittest.TestCase):
         paths = sorted(self.directory.iterdir())
         self.assertEqual(len(paths), 3)
         self.assertEqual([entry.payload for entry in read_entries(paths)], [b"one", b"two", b"three"])
+
+    def test_sync_forces_the_data_onto_the_disk(self):
+        writer = CaptureWriter(self.directory)
+        writer.write(500_000 * HOUR_NS, b"x")
+        with mock.patch.object(record.os, "fsync") as fsync:
+            writer.sync()
+        fsync.assert_called_once_with(writer._file.fileno())
+        self.assertIn(b"x", Path(writer._file.name).read_bytes())
+        writer._file.close()
 
     def test_file_names_use_utc_in_any_time_zone(self):
         self.addCleanup(time.tzset)  # runs after the patch below has restored TZ

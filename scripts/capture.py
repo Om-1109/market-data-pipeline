@@ -10,11 +10,14 @@ Markers are written by the recorder, never sent by the exchange:
     #CONNECT                                    a connection was opened
     #DISCONNECT                                 it ended, for whatever reason
     #GAP <symbol> <expected seq> <received seq> messages are missing before the previous line
+    #ESCAPED "<message>"                        a message from the exchange that contains a line
+                                                break, written as JSON text; see unescape()
 
 Files with names ending in .gz are compressed. Files sort by name in time order.
 """
 
 import gzip
+import json
 import zlib
 from collections.abc import Iterable, Iterator
 from pathlib import Path
@@ -25,6 +28,7 @@ CHANNEL = "ob_updates"
 CONNECT = b"#CONNECT"
 DISCONNECT = b"#DISCONNECT"
 GAP = b"#GAP"
+ESCAPED = b"#ESCAPED"
 
 
 class Entry(NamedTuple):
@@ -54,6 +58,17 @@ def read_entries(paths: Iterable[Path]) -> Iterator[Entry]:
                         yield Entry(where, None, line)
         except (EOFError, gzip.BadGzipFile, zlib.error) as error:
             yield Entry(f"{path.name}:{number + 1}", None, f"damaged gzip file: {error}".encode())
+
+
+def escape(raw: bytes) -> bytes:
+    """Turns a message with line breaks into one line. unescape() gives back the exact bytes."""
+    # surrogateescape: bytes that are not valid UTF-8 survive as well.
+    return ESCAPED + b" " + json.dumps(raw.decode("utf-8", "surrogateescape")).encode()
+
+
+def unescape(payload: bytes) -> bytes:
+    text = json.loads(payload.removeprefix(ESCAPED))
+    return text.encode("utf-8", "surrogateescape")
 
 
 def checksum(asks: list, bids: list) -> int:

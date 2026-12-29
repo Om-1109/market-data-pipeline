@@ -28,7 +28,7 @@ from pathlib import Path
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
 
-from capture import CHANNEL, CONNECT, DISCONNECT, GAP
+from capture import CHANNEL, CONNECT, DISCONNECT, GAP, escape
 
 URL = "wss://public-socket.india.delta.exchange"
 RAW_DATA = Path(__file__).resolve().parent.parent / "data" / "raw"
@@ -56,6 +56,7 @@ class Timing:
     sync_every: float = 2  # a crash loses at most this much
     stats_every: float = 60
     close_timeout: float = 2
+    frozen_after: float = 1  # a timer that is this late means that the whole program stood still
 
 
 class StopRequested(Exception):
@@ -302,6 +303,22 @@ class Recorder:
                 continue
             self._on_message(raw)
 
+    def _allow_for_a_freeze(self, now: float) -> None:
+        """If the program stood still (laptop asleep, Ctrl+Z), messages are waiting unread.
+
+        They may include the heartbeats that we seem to miss, so read them before giving up.
+        """
+        acks = [sub.ack_due for sub in self._subscriptions.values() if sub.ack_due is not None]
+        late = now - min(acks + [self._heartbeat_due])
+        if late < self.timing.frozen_after:
+            return
+        log.warning("the recorder was frozen, a timer is %.0f s late; checking the connection", late)
+        soon = now + self.timing.resubscribe_delay
+        self._heartbeat_due = max(self._heartbeat_due, soon)
+        for sub in self._subscriptions.values():
+            if sub.ack_due is not None:
+                sub.ack_due = max(sub.ack_due, soon)
+
     async def _subscribe(self, ws: ClientConnection, symbols: list[str], again=False) -> None:
         if again:
             # The server acknowledges a repeated subscribe but sends no new snapshot, and the
@@ -320,6 +337,7 @@ class Recorder:
 
     async def _handle_timers(self, ws: ClientConnection) -> None:
         now = time.monotonic()
+        self._allow_for_a_freeze(now)
         if now >= self._heartbeat_due:
             raise ConnectionLost(f"no heartbeat for {self.timing.heartbeat_timeout:g} s")
         subscriptions = list(self._subscriptions.items())
@@ -350,10 +368,11 @@ class Recorder:
         self.writer.write(time.time_ns(), payload)
 
     def _on_message(self, raw: bytes) -> None:
-        if b"\n" in raw:
-            # Changing the message is not an option, and splitting it would corrupt the file.
-            raise ValueError(f"cannot store a message with a line break on one line: {raw[:500]!r}")
-        self._write(raw)
+        if b"\n" in raw:  # as it is, it would become two broken lines
+            log.warning("a message contains a line break; saved as #ESCAPED: %r", raw[:200])
+            self._write(escape(raw))
+        else:
+            self._write(raw)
         self.messages += 1
         self.bytes += len(raw)
         try:
