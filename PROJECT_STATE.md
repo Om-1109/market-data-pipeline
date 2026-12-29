@@ -82,9 +82,8 @@ binary log, new benchmarks, fuzz targets, C++ WebSocket client, stats.
 
 - The new CI job `recorder tests` has not run on GitHub yet. CI runs on pull requests
   and on pushes to `main`, not on other pushes.
-- Recorder, known limits: after the laptop sleeps for more than 35 seconds, messages that
-  were waiting are dropped (marked with `#DISCONNECT`). A message containing a line break
-  would stop the recorder; none has been seen (ADR-009).
+- Recorder: how it behaves when the laptop really sleeps is UNTESTED; the tests only
+  freeze the program.
 - The perf part of `scripts/env_report.sh` is UNTESTED against real perf output.
 - Feed: the checksum of an *update* is not confirmed yet; it needs an order book
   (`docs/protocol.md`).
@@ -95,7 +94,8 @@ binary log, new benchmarks, fuzz targets, C++ WebSocket client, stats.
 2. Check the 2-hour recording (started 2026-12-29 04:18 UTC, log in `data/logs/`).
 3. Step 3 on `feat/parser`: continue from the draft in `~/.cache/mdp-recovered/part-b`
    (types, parser, checksum, `parse_capture`, tests). Still missing: the synthetic sample,
-   ADR-010 (integer prices), ADR-011 (simdjson), all 8 presets.
+   ADR-010 (integer prices), ADR-011 (simdjson), all 8 presets. The draft of
+   `parse_capture` skips every line that starts with `#`; it must report `#ESCAPED` lines.
 
 ## Time log
 

@@ -13,8 +13,8 @@ with `scripts/verify_capture.py`) and a few short test connections:
 
 | Question | Answer |
 |---|---|
-| Is `seq` per symbol? | Yes. Each symbol has its own counter, and each update adds exactly 1. No gap in 11,933 updates. |
-| Do snapshot checksums match? | Yes, in all snapshots seen so far. That is only one per symbol in this recording, because a snapshot is sent only after subscribing. |
+| Is `seq` per symbol? | Yes. Each symbol has its own counter, and each update adds exactly 1. No gap in 5,545 BTCUSD and 6,388 ETHUSD updates. |
+| Do snapshot checksums match? | Yes, 4 of 4: one per symbol in this recording, and one per symbol at the start of the next one. There are few because a snapshot is sent only after subscribing. |
 | Are decimals constant per symbol? | Yes. BTCUSD prices always had 1 decimal, ETHUSD prices always 2 (274,424 prices). Zeros at the end are kept: `101.0`, `3400.50`. Sizes are always whole numbers. |
 | What does an update look like? | About 22 changed levels on average, often on one side only: the other side is then `[]`. A size of `"0"` deletes a level. Both sides stay sorted from the best price. |
 
@@ -78,7 +78,8 @@ rejected channels, so the recorder and the parser must check **every** channel f
 {"channels":[{"name":"ob_updates","symbols":["BTCUSD"]}],"type":"unsubscribed"}
 ```
 
-**Heartbeat**, once enabled. None for 35 seconds means the connection is dead: reconnect.
+**Heartbeat**, about every 5 seconds once enabled (Delta's docs say 30). None for 35
+seconds means the connection is dead: reconnect.
 
 ```json
 {"ts_origin":1700000000000000,"ts_publish":1700000000000000,"type":"heartbeat"}
