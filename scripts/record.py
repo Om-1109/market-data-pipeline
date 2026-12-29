@@ -469,6 +469,8 @@ class Recorder:
                 log.error("%s", problem)
             return
         symbol, seq = message["sy"], message["seq"]
+        if not isinstance(seq, int):  # for example 1e999, which Python reads as infinity
+            raise TypeError(f"seq is not a whole number: {seq!r}")
         sub = self._subscriptions[symbol]
         if message["action"] == "snapshot":
             sub.has_snapshot = True

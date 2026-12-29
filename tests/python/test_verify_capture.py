@@ -268,6 +268,13 @@ class VerifyCaptureTest(unittest.TestCase):
         self.assertIn("cannot interpret", problem)
         self.assertEqual(report.symbols["BTCUSD"].messages, {"update": 1})
 
+    def test_an_infinite_seq_is_a_problem_and_not_a_crash(self):
+        for infinite in ("1e999", "-1e999", "NaN"):
+            lines = [(1, snapshot("BTCUSD", 7)), (2, update("BTCUSD", 8)), (3, update("BTCUSD", 9))]
+            lines.insert(2, (2, update("BTCUSD", 0).replace('"seq": 0', f'"seq": {infinite}')))
+            found = self.problems(*lines)
+            self.assertIn("x.tsv:3: seq gap on BTCUSD: expected 9, got", found[0])
+
     def test_the_command_in_the_readme_checks_both_kinds_of_files(self):
         readme = (SCRIPTS.parent / "README.md").read_text()
         (command,) = [line for line in readme.splitlines() if "scripts/verify_capture.py" in line]

@@ -438,6 +438,26 @@ class RecorderTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recorder.gaps, 1)
         self.assertEqual(len(logs.output), 1, "the reply to our unsubscribe is nothing unusual")
 
+    async def test_an_infinite_seq_does_not_stop_the_recorder(self):
+        # Python reads the JSON number 1e999 as infinity, which cannot be written as an integer.
+        infinite = update("BTCUSD", 11).replace('"seq": 11', '"seq": 1e999')
+
+        async def script(client):
+            await client.accept(seq=10)
+            await client.send(infinite, update("BTCUSD", 12))
+            await client.accept(seq=12)  # the unreadable message is a gap, repaired as usual
+            await client.send(update("BTCUSD", 13))
+            await client.stay_alive()
+
+        async with FakeExchange(script) as exchange:
+            with self.assertLogs("record", "WARNING") as logs:
+                async with self.recording(exchange) as (recorder, until):
+                    await until(lambda: update("BTCUSD", 13).encode() in self.written(recorder))
+        self.assertIn(infinite.encode(), self.payloads())
+        self.assertIn(b"#GAP BTCUSD 11 12", self.payloads())
+        self.assertEqual((recorder.gaps, recorder.connections), (1, 1))
+        self.assertIn("seq is not a whole number", logs.output[0])
+
     async def test_an_update_before_the_first_snapshot_is_not_a_gap(self):
         async def script(client):
             symbols = await client.expect_subscribe()
