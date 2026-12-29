@@ -134,3 +134,21 @@ Records without a status line are still in force.
   program links the other module; `mdp_unit_tests` links them all. We check
   dependencies in review. One test program per module would catch forbidden calls,
   but is not worth it for a single module.
+
+## ADR-009: The raw capture stores every message unmodified (Phase 1, Step 2)
+
+- **Context:** A live market cannot be recorded a second time. Our understanding of
+  the feed, and our parser, will contain mistakes at first.
+- **Decision:** The recorder writes the exact bytes of each message, before it tries
+  to understand them, one message per line after the local receive time. It adds
+  only marker lines, for connects, disconnects and sequence gaps. Everything else
+  (typed messages, statistics, an order book) is computed later from these files.
+- **Alternatives:** (a) Parse first and store typed records: smaller files, but a
+  parser bug would destroy data for good. (b) Decode the JSON and write it again:
+  this can change number formats and field order, and the checksum depends on the
+  exact price text. (c) Capture network packets: complete, but encrypted.
+- **Consequences:** Any later step can be repeated on the same data. Files are bigger
+  than typed records (gzip helps a lot), and every reader has to parse JSON. A
+  message that contains a line break cannot be stored on one line, so the recorder
+  stops with an error if one ever arrives, instead of changing it. Real captures are
+  never committed, because Delta's terms of use restrict republishing its data.
