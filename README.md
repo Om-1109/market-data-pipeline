@@ -129,10 +129,11 @@ timeout --preserve-status -s INT 24h .venv/bin/python scripts/record.py
 Files go to `data/raw/`, one per UTC hour, compressed once closed. They stay on your
 machine: Delta's terms of use restrict republishing its data, so git ignores them.
 
-Check what was recorded. The command exits non-zero if it finds a problem:
+Check what was recorded. The command exits non-zero if it finds a problem. It also covers
+a `.tsv` file, which is either still being written or was left behind by a crash:
 
 ```bash
-.venv/bin/python scripts/verify_capture.py data/raw/*.gz
+.venv/bin/python scripts/verify_capture.py data/raw/ob_updates_*
 ```
 
 Test the scripts against a fake exchange on your own machine:

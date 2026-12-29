@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Checks files written by record.py and describes what is in them.
 
-    .venv/bin/python scripts/verify_capture.py data/raw/*.gz
+    .venv/bin/python scripts/verify_capture.py data/raw/ob_updates_*
 
-Files are read as one stream, in the order given. Exits 1 if it finds a problem.
+This includes the .tsv file that a crash leaves behind. Files are read as one stream, in the order
+given. Exits 1 if it finds a problem; warnings do not change the exit code.
 """
 
 import argparse
@@ -24,6 +25,11 @@ from capture import (
     read_entries,
     unescape,
 )
+
+
+# A larger step back is not a normal correction of the system clock.
+SMALL_CLOCK_CORRECTION = 60 * 1_000_000_000
+LONG_SILENCE = 60 * 1_000_000_000
 
 
 def seconds(ns: int) -> str:
@@ -70,10 +76,18 @@ class Symbol:
 
 
 @dataclass
+class Connection:
+    start: str | None  # where it was opened; None: before the first file
+    expected: set = field(default_factory=set)  # symbols that should get a snapshot
+    snapshots: set = field(default_factory=set)  # symbols that did
+
+
+@dataclass
 class Report:
     symbols: dict = field(default_factory=lambda: defaultdict(Symbol))
     other_types: Counter = field(default_factory=Counter)
-    problems: list = field(default_factory=list)
+    problems: list = field(default_factory=list)  # the capture is not good
+    warnings: list = field(default_factory=list)  # worth a look, but can be harmless
     connects: int = 0
     disconnects: int = 0
     first_ns: int | None = None
@@ -84,60 +98,127 @@ class Report:
 
 def examine(paths: list[Path]) -> Report:
     report = Report()
-    connected = False
+    connection: Connection | None = None  # None: not connected
     previous_ns = None
+    where = "-"
 
     def end_connection(ns: int, where: str) -> None:
+        if connection is None:
+            return
         report.silence.end(ns, where)
         for symbol in report.symbols.values():
             symbol.silence.end(ns, where)
             symbol.last_seq = None  # the next connection starts from nothing
+        if connection.start is None:
+            return  # its snapshots may be in an earlier file
+        missing = sorted(connection.expected - connection.snapshots)
+        if missing or not connection.snapshots:
+            report.problems.append(
+                f"{connection.start}: no snapshot {'of ' + ', '.join(missing) if missing else 'at all'}"
+                " in the connection that starts here"
+            )
 
-    for where, ns, payload in read_entries(paths):
-        if ns is None:
-            report.problems.append(f"{where}: broken line: {payload[:120]!r}")
+    for path in paths:
+        if path.suffix == ".gz" and path.with_suffix("") in paths:
+            # gzip deletes the original last, so if both exist, only the original is complete.
+            report.warnings.append(f"{path.name}: skipped, its compression was interrupted")
             continue
-        report.first_ns = ns if report.first_ns is None else report.first_ns
-        previous_ns, report.last_ns = report.last_ns, ns
-        last_where = where
-        if payload == CONNECT:
-            if connected:
-                report.problems.append(f"{where}: the recorder was killed before this line")
-                end_connection(previous_ns, where)
-            report.connects += 1
-            connected = True
-            # The entry before this one is the last sign of the previous connection.
-            report.disconnected_ns += 0 if previous_ns is None else ns - previous_ns
-        elif payload == DISCONNECT:
-            report.disconnects += 1
-            connected = False
-            end_connection(ns, where)
-        elif payload.startswith(GAP + b" "):
-            pass  # the recorder's own note; we look for gaps ourselves
-        elif payload.startswith(b"#") and not payload.startswith(ESCAPED + b" "):
-            report.problems.append(f"{where}: unknown marker {payload[:60]!r}")
-        else:
-            report.silence.message(ns, where)
-            try:
-                if payload.startswith(ESCAPED):
-                    payload = unescape(payload)
+        entries = 0
+        file_begins = True
+        for entries, (where, ns, payload) in enumerate(read_entries([path]), start=1):
+            if ns is None:
+                report.problems.append(f"{where}: broken line: {payload[:120]!r}")
+                continue
+
+            if previous_ns is not None and ns < previous_ns:
+                back = f"{seconds(previous_ns - ns)}"
+                if file_begins:
                     report.problems.append(
-                        f"{where}: the message contained a line break: {payload[:120]!r}"
+                        f"{where}: the files overlap or are in the wrong order: this one starts"
+                        f" {back} before the end of the one before. Other problems may be false"
                     )
-                examine_message(report, where, ns, json.loads(payload))
-            except (ValueError, LookupError, TypeError, AttributeError) as error:
-                report.problems.append(f"{where}: cannot interpret ({error!r}): {payload[:120]!r}")
-    if report.last_ns is not None:
-        end_connection(report.last_ns, last_where)
+                    end_connection(previous_ns, where)
+                    connection = previous_ns = None
+                elif previous_ns - ns <= SMALL_CLOCK_CORRECTION:
+                    report.warnings.append(f"{where}: the clock went back by {back}")
+                else:
+                    report.problems.append(f"{where}: the clock went back by {back}")
+            file_begins = False
+            report.first_ns = ns if report.first_ns is None else min(ns, report.first_ns)
+            report.last_ns = ns if report.last_ns is None else max(ns, report.last_ns)
+
+            if payload == CONNECT:
+                if connection is not None:
+                    report.problems.append(f"{where}: the recorder was killed before this line")
+                    end_connection(previous_ns, where)
+                if previous_ns is not None:
+                    # The entry before this one is the last sign of the previous connection.
+                    report.disconnected_ns += max(0, ns - previous_ns)
+                report.connects += 1
+                connection = Connection(where)
+                report.silence.last = ns
+                for name, symbol in report.symbols.items():
+                    symbol.silence.last = ns
+                    connection.expected.add(name)
+            elif payload == DISCONNECT:
+                report.disconnects += 1
+                end_connection(ns, where)
+                connection = None
+            else:
+                if connection is None:  # it began before the first file
+                    connection = Connection(start=None)
+                if payload.startswith(GAP + b" "):
+                    pass  # the recorder's own note; we look for gaps ourselves
+                elif payload.startswith(b"#") and not payload.startswith(ESCAPED + b" "):
+                    report.problems.append(f"{where}: unknown marker {payload[:60]!r}")
+                else:
+                    examine_payload(report, connection, where, ns, payload)
+            previous_ns = ns
+        if entries == 0:
+            report.problems.append(f"{path.name}: the file is empty")
+
+    if connection is not None:
+        end_connection(previous_ns, where)
+        report.warnings.append(
+            f"{where}: the capture ends here without #DISCONNECT: the recorder was killed, is still"
+            " running, or a later file is missing"
+        )
+    silences = [("at all", report.silence)]
+    silences += [(f"about {name}", symbol.silence) for name, symbol in sorted(report.symbols.items())]
+    for what, silence in silences:
+        if silence.longest > LONG_SILENCE:
+            report.warnings.append(
+                f"{silence.where}: no message {what} for {seconds(silence.longest)} before this line"
+            )
     return report
 
 
-def examine_message(report: Report, where: str, ns: int, message: dict) -> None:
+def examine_payload(
+    report: Report, connection: Connection, where: str, ns: int, payload: bytes
+) -> None:
+    report.silence.message(ns, where)
+    try:
+        if payload.startswith(ESCAPED):
+            payload = unescape(payload)
+            report.problems.append(f"{where}: the message contained a line break: {payload[:120]!r}")
+        examine_message(report, connection, where, ns, json.loads(payload))
+    except (ValueError, LookupError, TypeError, AttributeError, RecursionError) as error:
+        report.problems.append(f"{where}: cannot interpret ({error!r}): {payload[:120]!r}")
+
+
+def examine_message(
+    report: Report, connection: Connection, where: str, ns: int, message: dict
+) -> None:
     if message["type"] != CHANNEL:
         report.other_types[message["type"]] += 1
         for channel in message.get("channels", []):
             if "error" in channel:
                 report.problems.append(f"{where}: subscription rejected: {channel}")
+            elif message["type"] == "subscriptions" and channel["name"] == CHANNEL:
+                for name in channel["symbols"]:
+                    connection.expected.add(name)
+                    if report.symbols[name].silence.last is None:
+                        report.symbols[name].silence.last = ns  # from now on we wait for it
         return
     action = message["action"]
     if action == "error":
@@ -147,6 +228,7 @@ def examine_message(report: Report, where: str, ns: int, message: dict) -> None:
     symbol = report.symbols[message["sy"]]
     symbol.messages[action] += 1
     symbol.silence.message(ns, where)
+    (connection.snapshots if action == "snapshot" else connection.expected).add(message["sy"])
 
     seq = message["seq"]
     if action != "snapshot" and symbol.last_seq is not None and seq != symbol.last_seq + 1:
@@ -194,7 +276,19 @@ def add_price_format_problems(report: Report) -> None:
 def show(report: Report) -> None:
     if report.first_ns is None:
         print("no entries")
-        return
+    else:
+        show_contents(report)
+    print()
+    for title, found in (("WARNING", report.warnings), ("PROBLEM", report.problems)):
+        for text in found[:50]:
+            print(f"{title} {text}")
+        if len(found) > 50:
+            print(f"... and {len(found) - 50} more {title.lower()}s")
+    result = f"{len(report.problems)} problems" if report.problems else "OK, no problems"
+    print(f"RESULT: {result}" + (f", {len(report.warnings)} warnings" if report.warnings else ""))
+
+
+def show_contents(report: Report) -> None:
     start, end = (datetime.fromtimestamp(ns / 1e9, UTC) for ns in (report.first_ns, report.last_ns))
     print(f"time covered      {start:%Y-%m-%d %H:%M:%S} to {end:%Y-%m-%d %H:%M:%S} UTC,"
           f" {seconds(report.last_ns - report.first_ns)}")
@@ -212,12 +306,6 @@ def show(report: Report) -> None:
         print("  price decimals  " + ", ".join(f"{d}: {n}" for d, n in sorted(symbol.price_decimals.items()))
               + f"  ({symbol.prices_ending_in_zero} of {prices} end in 0)")
         print("  size decimals   " + ", ".join(f"{d}: {n}" for d, n in sorted(symbol.size_decimals.items())))
-    print()
-    for problem in report.problems[:50]:
-        print(f"PROBLEM {problem}")
-    if len(report.problems) > 50:
-        print(f"... and {len(report.problems) - 50} more problems")
-    print(f"RESULT: {len(report.problems)} problems" if report.problems else "RESULT: OK, no problems")
 
 
 def main() -> int:

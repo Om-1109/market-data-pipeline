@@ -67,7 +67,7 @@ class VerifyCaptureTest(unittest.TestCase):
             (4, snapshot("BTCUSD", 700)),
             (5, "#DISCONNECT"),
             (25, "#CONNECT"),
-            (26, update("BTCUSD", 1)),
+            (26, snapshot("BTCUSD", 1)),
         ]
         self.assertEqual(self.problems(*lines), ["x.tsv:3: seq gap on BTCUSD: expected 8, got 9"])
         report = self.examine(self.directory / "x.tsv")
@@ -125,6 +125,154 @@ class VerifyCaptureTest(unittest.TestCase):
             )
         )
         self.assertEqual(report.disconnected_ns, 32 * SECOND)
+
+    # --- captures without usable data must not pass
+
+    def test_a_symbol_without_a_snapshot_is_a_problem(self):
+        for middle in (
+            [(2, ack("BTCUSD", "TYPO")), (3, snapshot("BTCUSD", 1))],  # acknowledged, never served
+            [(2, snapshot("BTCUSD", 1)), (3, update("TYPO", 5))],  # updates only
+        ):
+            found = self.problems((1, "#CONNECT"), *middle, (9, "#DISCONNECT"))
+            self.assertEqual(found, ["x.tsv:1: no snapshot of TYPO in the connection that starts here"])
+
+    def test_a_connection_without_any_book_data_is_a_problem(self):
+        found = self.problems((1, "#CONNECT"), (2, HEARTBEAT), (3, "#DISCONNECT"))
+        self.assertEqual(found, ["x.tsv:1: no snapshot at all in the connection that starts here"])
+
+    def test_a_symbol_that_is_missing_after_a_reconnect_is_a_problem(self):
+        lines = [
+            (1, "#CONNECT"),
+            (2, snapshot("BTCUSD", 1)),
+            (2, snapshot("ETHUSD", 1)),
+            (3, "#DISCONNECT"),
+            (4, "#CONNECT"),
+            (5, snapshot("BTCUSD", 1)),
+        ]
+        expected = ["x.tsv:5: no snapshot of ETHUSD in the connection that starts here"]
+        self.assertEqual(self.problems(*lines, (9, "#DISCONNECT")), expected)
+        # If it comes back later in the connection, the silence before it still shows.
+        report = self.examine(self.write("x.tsv", *lines, (904, snapshot("ETHUSD", 9))))
+        self.assertEqual(report.symbols["ETHUSD"].silence.longest, 900 * SECOND)
+        self.assertIn("no message about ETHUSD for 900.0 s", " ".join(report.warnings))
+
+    def test_a_file_that_starts_in_the_middle_of_a_connection_needs_no_snapshot(self):
+        report = self.examine(self.write("x.tsv", (1, update("BTCUSD", 1)), (2, "#DISCONNECT")))
+        self.assertEqual((report.problems, report.warnings), ([], []))
+
+    def test_an_empty_file_is_a_problem(self):
+        good = self.write("1.tsv", (1, update("BTCUSD", 1)))
+        zeros = self.directory / "2.tsv.gz"
+        zeros.write_bytes(b"")  # what a power cut can leave behind
+        found = self.examine(good, zeros, self.write("3.tsv")).problems
+        self.assertEqual(found, ["2.tsv.gz: the file is empty", "3.tsv: the file is empty"])
+
+    # --- where a capture begins and ends
+
+    def test_a_kill_is_noticed_in_a_capture_that_starts_in_the_middle_of_a_connection(self):
+        for first in (update("BTCUSD", 5), "#GAP BTCUSD 3 5"):
+            path = self.write(
+                "x.tsv", (1, first), (9001, "#CONNECT"), (9001, update("BTCUSD", 50)),
+                (9002, snapshot("BTCUSD", 50)), (9003, "#DISCONNECT"),
+            )  # fmt: skip
+            report = self.examine(path)
+            self.assertEqual(report.problems, ["x.tsv:2: the recorder was killed before this line"])
+            self.assertEqual(report.disconnected_ns, 9000 * SECOND)
+            self.assertLessEqual(report.silence.longest, SECOND)
+
+    def test_a_capture_that_ends_without_disconnect_gives_a_warning(self):
+        report = self.examine(self.write("x.tsv", (1, "#CONNECT"), (2, snapshot("BTCUSD", 1))))
+        self.assertEqual(report.problems, [])
+        (warning,) = report.warnings
+        self.assertIn("x.tsv:2: the capture ends here without #DISCONNECT", warning)
+
+    # --- time
+
+    def test_a_small_step_back_in_time_is_only_a_warning(self):
+        lines = [(100, "#CONNECT"), (101, snapshot("BTCUSD", 1)), (99.5, update("BTCUSD", 2))]
+        report = self.examine(self.write("x.tsv", *lines, (102, "#DISCONNECT")))
+        self.assertEqual(report.problems, [])
+        self.assertEqual(report.warnings, ["x.tsv:3: the clock went back by 1.5 s"])
+
+    def test_a_large_step_back_in_time_is_a_problem(self):
+        lines = [(1000, "#CONNECT"), (1001, snapshot("BTCUSD", 1)), (900, update("BTCUSD", 2))]
+        found = self.problems(*lines, (1002, "#DISCONNECT"))
+        self.assertEqual(found, ["x.tsv:3: the clock went back by 101.0 s"])
+
+    def test_overlapping_or_wrongly_ordered_files_are_a_problem(self):
+        def connection(name, start):
+            return self.write(
+                name, (start, "#CONNECT"), (start + 1, snapshot("BTCUSD", start)),
+                (start + 5, "#DISCONNECT"),
+            )  # fmt: skip
+
+        first, overlapping, later = connection("1", 100), connection("2", 104), connection("3", 200)
+        self.assertEqual(self.examine(first, later).problems, [])
+        for paths in [(first, overlapping), (later, first), (first, first)]:
+            report = self.examine(*paths)
+            (problem,) = report.problems  # and no false ones
+            self.assertIn("overlap or are in the wrong order", problem)
+            self.assertGreaterEqual(report.disconnected_ns, 0)
+            self.assertGreater(report.last_ns, report.first_ns)
+
+    def test_files_of_two_recorders_are_reported_as_overlapping_first(self):
+        # Two recorders, two hours: the files of one lie between the files of the other.
+        report = self.examine(
+            self.write("1", (10, "#CONNECT"), (11, snapshot("BTCUSD", 1)), (99, update("BTCUSD", 2))),
+            self.write("2", (20, "#CONNECT"), (21, snapshot("BTCUSD", 1)), (98, update("BTCUSD", 2))),
+            self.write("3", (100, update("BTCUSD", 3)), (101, "#DISCONNECT")),
+        )
+        self.assertIn("2:1: the files overlap", report.problems[0])
+
+    def test_a_broken_first_line_does_not_hide_an_overlap(self):
+        second = self.write("2", (20, "x"), (21, HEARTBEAT))
+        second.write_bytes(b"cut off\n" + second.read_bytes())
+        found = self.examine(self.write("1", (30, HEARTBEAT)), second).problems
+        self.assertIn("overlap", " ".join(found))
+
+    def test_an_interrupted_compression_is_no_problem(self):
+        # gzip deletes the original last, so after a power cut both files can exist.
+        original = self.write(
+            "x.tsv", (1, "#CONNECT"), (2, snapshot("BTCUSD", 7)), (3, "#DISCONNECT")
+        )
+        partial = self.directory / "x.tsv.gz"
+        partial.write_bytes(gzip.compress(original.read_bytes())[:20])
+        report = self.examine(original, partial)
+        self.assertEqual(report.problems, [])
+        self.assertEqual(report.symbols["BTCUSD"].messages, {"snapshot": 1})
+        self.assertIn("x.tsv.gz: skipped", report.warnings[0])
+
+    def test_a_deeply_nested_message_is_a_problem_and_not_a_crash(self):
+        report = self.examine(self.write("x.tsv", (1, "[" * 200_000), (2, update("BTCUSD", 1))))
+        (problem,) = report.problems
+        self.assertIn("cannot interpret", problem)
+        self.assertEqual(report.symbols["BTCUSD"].messages, {"update": 1})
+
+    def test_the_command_in_the_readme_checks_both_kinds_of_files(self):
+        readme = (SCRIPTS.parent / "README.md").read_text()
+        (command,) = [line for line in readme.splitlines() if "scripts/verify_capture.py" in line]
+        command = command.replace(".venv/bin/python", sys.executable).replace(
+            "data/raw", str(self.directory)
+        )
+        connection = [(1, "#CONNECT"), (2, snapshot("BTCUSD", 7)), (3, "#DISCONNECT")]
+        crashed = [(4, "#CONNECT"), (5, snapshot("BTCUSD", 7)), (6, "cut off")]
+        closed_name, open_name = "ob_updates_20270115T080000.000000Z.tsv.gz", "ob_updates_20270115T090000.000000Z.tsv"
+
+        def run() -> tuple[int, str]:
+            result = subprocess.run(
+                command, shell=True, cwd=SCRIPTS.parent, capture_output=True, text=True, check=False
+            )
+            return result.returncode, result.stdout
+
+        closed = self.write(closed_name, *connection)
+        code, text = run()  # only .gz
+        self.assertEqual((code, "RESULT: OK" in text), (0, True), text)
+        self.write(open_name, *crashed)
+        code, text = run()  # both
+        self.assertEqual((code, open_name in text), (1, True), text)
+        closed.unlink()
+        code, text = run()  # only .tsv
+        self.assertEqual((code, open_name in text), (1, True), text)
 
     def test_a_wrong_snapshot_checksum_is_a_problem(self):
         broken = json.loads(snapshot("BTCUSD", 7))
@@ -185,10 +333,8 @@ class VerifyCaptureTest(unittest.TestCase):
         found = self.problems(
             (1, "#CONNECT"), (2, rejection("made-up")), (3, server_error("BTCUSD")), (9, "#CONNECT")
         )
-        self.assertEqual(len(found), 3)
-        self.assertIn("made-up", found[0])
-        self.assertIn("server error", found[1])
-        self.assertIn("killed", found[2])
+        for number, expected in enumerate(["made-up", "server error", "killed"]):
+            self.assertIn(expected, found[number])
 
     def test_the_command_reports_success_and_failure(self):
         good = self.write("good.tsv", (1, "#CONNECT"), (2, snapshot("BTCUSD", 7)), (3, "#DISCONNECT"))
